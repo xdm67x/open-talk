@@ -2,8 +2,31 @@
 
 Local speech-to-speech MCP server for AI agents: stdio only (no network port),
 macOS / Apple Silicon, built on the low-level [`mcp`](https://github.com/modelcontextprotocol/python-sdk)
-SDK. Skeleton for now: the only tool is `ping`; design in
-[issue #1](https://github.com/xdm67x/parley/issues/1).
+SDK. Full-duplex voice sessions with barge-in, real local STT/TTS (or a fake
+engine for tests); design in [issue #1](https://github.com/xdm67x/parley/issues/1).
+
+## Tools & events
+
+Ten tools: `ping`, `voice_devices_list`, `voice_session_start`, `voice_session_stop`,
+`voice_session_list`, `voice_session_switch`, `voice_session_status`, `voice_speak_text`,
+`voice_stream_audio_open` (then send `voice/stream_audio_chunk` / `voice/stream_audio_close`
+notifications with the agent's own PCM), `voice_next_event` (polls the event queue,
+`timeout_ms` <= 30000, returns `{seq, type, payload}[]`).
+
+Events (server -> client): `voice/transcript`, `voice/interrupt_detected`,
+`voice/speaker_changed`, `voice/error` — as best-effort `voice/*` notifications and
+reliably via `voice_next_event`. Every event carries `t_ms` on one session clock
+(ms since the session started). `voice_session_status` also returns `latency_ms`:
+per-turn samples of `capture`, `vad`, `stt`, `client`, `first_audio`, `end_to_end`.
+
+### Multi-session
+
+Several sessions can exist; at most one is **active** (owns the audio devices and the
+engine). `voice_session_start` creates a session, makes it active and stops the
+previously active one. `voice_session_stop` stops a session but keeps it listed
+(state `stopped`). `voice_session_list` returns `active_id` and every session with its
+state. `voice_session_switch {session_id}` stops the active session and resumes a
+stopped one, reopening its devices and engine.
 
 ## Install
 
