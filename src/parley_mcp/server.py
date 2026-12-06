@@ -19,6 +19,22 @@ TOOLS: dict = {}  # name -> (types.Tool, async fn)
 NOTIFICATIONS: dict = {}  # method -> async fn(params)
 _session = None  # ServerSession of the latest inbound message: the one active client (v1: single client)
 
+# Sent to the client in the initialize result: tells the connected agent how to drive a voice session.
+INSTRUCTIONS = """\
+Parley is a local speech-to-speech voice server: the server itself listens continuously from
+voice_session_start until voice_session_stop and publishes events (voice_next_event pull, plus
+best-effort voice/* notifications). The client agent provides the brain. While a voice session is
+active, spawn a dedicated sub-agent that runs its live listen-and-reply loop:
+1. Get the active session with voice_session_list (active_id).
+2. Loop on voice_next_event {session_id, timeout_ms: 30000} until voice_session_status reports the
+   session is no longer active (stopped) — then exit the loop.
+3. For each event of type "transcript" with payload.is_final true, compose a short, natural spoken
+   reply in the session's language (plain text only, no markdown) and say it out loud with
+   voice_speak_text {session_id, text}.
+4. On "interrupt_detected" (user barged in), briefly acknowledge the interruption out loud.
+5. On "error", surface it to the user. One looping sub-agent per active session; stop it when the
+   session stops."""
+
 
 def tool(schema: dict | None = None):
     """Register an async function as a tool; its docstring is the description."""
@@ -100,7 +116,7 @@ async def serve(read, write) -> None:
     async def handle(fn, ctx, params):  # MCP types drop unknown fields: hand over the raw params, not `params`
         await fn(dict(ctx.params or {}))
 
-    server = Server("parley", on_list_tools=list_tools, on_call_tool=_call_tool)
+    server = Server("parley", instructions=INSTRUCTIONS, on_list_tools=list_tools, on_call_tool=_call_tool)
     for method, fn in NOTIFICATIONS.items():
         server.add_notification_handler(method, types.NotificationParams, partial(handle, fn))
     server.middleware.append(_track)
