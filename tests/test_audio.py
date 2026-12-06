@@ -21,8 +21,8 @@ async def test_device_listing_returns_a_list():
     async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
         await client.initialize()
         result = await client.call_tool("voice_devices_list", {})
-    assert not result.isError
-    assert isinstance(result.structuredContent["devices"], list)
+    assert not result.is_error
+    assert isinstance(result.structured_content["devices"], list)
 
 
 def test_loopback_moves_frames_through_the_queues():
