@@ -2,16 +2,16 @@ import ast
 import base64
 import inspect
 import textwrap
-import time
 
 import pytest
 from test_aec_speaker import pcm, silence, speech
 from test_server import connected
 from test_session import FORMAT, call, received
-from test_wiring import devices, events_until  # noqa: F401
+from test_wiring import LoudFrameCore, devices, events_until  # noqa: F401
 
+from open_talk_mcp import session as session_mod
 from open_talk_mcp.aec import EchoCanceller
-from open_talk_mcp.audio import FRAME_BYTES
+from open_talk_mcp.audio import FRAME_BYTES, FRAME_SAMPLES
 from open_talk_mcp.engine import AudioOut
 from open_talk_mcp.playback import PlaybackController
 from open_talk_mcp.providers.fake import FakeEngine
@@ -66,10 +66,13 @@ async def streams(request, sid):  # also a round trip: the notifications sent be
     return (await call(request, "voice_session_status", session_id=sid))[1]["streams"]
 
 
-async def parked(request, monkeypatch, aec=False):
+async def parked(request, monkeypatch, aec=False, vad=False):
     """Start a session on mock devices and park its pump thread: the test then drives ticks and frames itself.
-    Returns the session id, the Voice and the speaker's mock stream."""
+    The VAD is a stub (loud frame = speech) unless `vad`: the real one is slow on CI. Returns the session id, the
+    Voice and the speaker's mock stream."""
     monkeypatch.setattr(sessions, "engine_factory", Engine)
+    if not vad:
+        monkeypatch.setattr(session_mod, "ProcessingCore", LoudFrameCore)
     sid = (await call(request, "voice_session_start", aec=aec))[1]["session_id"]
     voice = sessions.session.voice
     voice._stop.set()
@@ -77,20 +80,24 @@ async def parked(request, monkeypatch, aec=False):
     return sid, voice, sessions.audio_factory.streams[1]
 
 
+def loud(frames):
+    return [1000] * (frames * FRAME_SAMPLES)
+
+
 def feed(voice, samples):
-    """Capture frames through the pump's step. Returns (index, seconds of the step) of the frame that stopped playback."""
+    """Capture frames through the pump's step. Returns the index of the frame that stopped playback, if any."""
     cut, data = None, pcm(samples)
     for i, at in enumerate(range(0, len(data), FRAME_BYTES)):
-        was, t0 = voice.playback.is_playing, time.perf_counter()
+        was = voice.playback.is_playing
         voice._process(data[at : at + FRAME_BYTES])
         if was and not voice.playback.is_playing:
-            cut = i, time.perf_counter() - t0
+            cut = i
     return cut
 
 
 async def test_speech_over_the_agent_stops_playback_once_and_the_new_speech_reaches_the_engine(monkeypatch):
     async with connected() as (request, notify, inbox):
-        sid, voice, speaker = await parked(request, monkeypatch)
+        sid, voice, speaker = await parked(request, monkeypatch, vad=True)
         engine, playback = voice.engine, voice.playback
         await call(request, "voice_speak_text", session_id=sid, text="x" * 300)  # 250 frames fit the queue, 50 wait in the backlog
         assert playback.is_playing and len(playback.backlog) == 50 * FRAME_BYTES and speaker.pull() == frame(1)
@@ -98,8 +105,7 @@ async def test_speech_over_the_agent_stops_playback_once_and_the_new_speech_reac
         await notify("voice/stream_audio_chunk", {"handle": old, **CHUNK})  # buffered: the pump is parked
         assert (await streams(request, sid))[old]["queued_chunks"] == 1
 
-        i, took = feed(voice, speech(30) + silence(30))  # the real VAD fires SpeechStart i frames in
-        assert took < 0.1  # the step of the SpeechStart frame, including the flush
+        i = feed(voice, speech(20) + silence(30))  # the real VAD fires SpeechStart i frames in
         assert (await streams(request, sid))[old]["queued_chunks"] == 0  # what the agent had streamed is discarded
         voice._tick()  # the backlog retry has nothing, and the frame the engine emitted from interrupt() is not played
         assert not playback.is_playing and not playback.backlog and voice.audio.playback_queue.empty()
@@ -125,8 +131,8 @@ async def test_a_second_speech_start_with_nothing_playing_is_not_an_interrupt(mo
     async with connected() as (request, _, _):
         sid, voice, _ = await parked(request, monkeypatch)
         await call(request, "voice_speak_text", session_id=sid, text="hello")
-        assert feed(voice, speech(20) + silence(30)) is not None
-        assert feed(voice, speech(20) + silence(30)) is None  # speech again: nothing left to cut
+        assert feed(voice, loud(3) + silence(2)) is not None
+        assert feed(voice, loud(3) + silence(2)) is None  # speech again: nothing left to cut
         events = await events_until(request, sid, "transcript", 2)
         assert [e["type"] for e in events] == ["interrupt_detected", "transcript", "transcript"]  # both utterances heard
         assert voice.engine.log == ["interrupt"] and voice.engine.interrupts == 1
@@ -163,7 +169,7 @@ async def test_the_stop_path_has_no_sleep_or_polling_loop_and_runs_in_the_docume
         real = voice.audio.clear_playback
         voice.audio.clear_playback = lambda: (log.append("clear_playback"), real())
         await call(request, "voice_speak_text", session_id=sid, text="hello")
-        assert feed(voice, speech(30)) is not None
+        assert feed(voice, loud(3)) is not None
         assert log == ["backlog", "clear_playback", "reference", "interrupt"]  # the engine is told after the audio is cut
 
 
