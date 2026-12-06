@@ -6,35 +6,38 @@ import json
 import logging
 import pkgutil
 import sys
+from functools import partial
 
 import anyio
 from mcp import types
-from mcp.server.lowlevel import Server
+from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.shared.message import SessionMessage
+from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 
 log = logging.getLogger("open_talk_mcp")
 TOOLS: dict = {}  # name -> (types.Tool, async fn)
 NOTIFICATIONS: dict = {}  # method -> async fn(params)
+_session = None  # ServerSession of the latest inbound message: the one active client (v1: single client)
 
 
 def tool(schema: dict | None = None):
     """Register an async function as a tool; its docstring is the description."""
 
     def register(fn):
-        spec = types.Tool(
-            name=fn.__name__,
-            description=inspect.getdoc(fn) or "",
-            inputSchema=schema or {"type": "object", "properties": {}},
-        )
-        TOOLS[fn.__name__] = (spec, fn)
+        # 2.x rejects a tools/list entry whose schema lacks "type": "object", so default it
+        schema_ = {"type": "object", "properties": {}, **(schema or {})}
+        TOOLS[fn.__name__] = (types.Tool(name=fn.__name__, description=inspect.getdoc(fn) or "", input_schema=schema_), fn)
         return fn
 
     return register
 
 
 def notification(method: str):
-    """Register an async handler(params) for a client->server notification."""
+    """Register an async handler(params: dict) for a client->server notification.
+
+    Handlers run as concurrent tasks started in arrival order: a slow one does not block the next ones and
+    completion order is not guaranteed, so to keep order (audio chunks) enqueue synchronously and return.
+    """
 
     def register(fn):
         NOTIFICATIONS[method] = fn
@@ -49,45 +52,62 @@ def discover(package: str = "open_talk_mcp") -> None:
         importlib.import_module(info.name)
 
 
+async def notify(method: str, params: dict) -> bool:
+    """Send a server->client notification with any method (e.g. voice/transcript); True if sent. Never raises.
+
+    Legacy `initialize` era: sent free-standing. Modern era (2026-07-28 over stdio): the spec allows only
+    responses and request-tied notifications, yet 2.x would write a custom method to the pipe, so this
+    returns False (use the voice_next_event pull tool). Also False, logged at DEBUG, with no client connected.
+    """
+    session = _session
+    if session is None or session.protocol_version in MODERN_PROTOCOL_VERSIONS:
+        log.debug("notify %s dropped: no client, or modern era", method)
+        return False
+    try:  # 2.x has no raw-method send: a generic Notification dumps as is (the ServerNotification union is not enforced)
+        await session.send_notification(types.Notification[dict, str](method=method, params=params))
+    except Exception:
+        log.exception("notify %s failed", method)
+        return False
+    return True
+
+
+async def _call_tool(ctx, params: types.CallToolRequestParams) -> types.CallToolResult:
+    try:
+        if params.name not in TOOLS:
+            raise LookupError("unknown tool")
+        data = await TOOLS[params.name][1](**(params.arguments or {}))
+        # 2.x no longer wraps a returned dict: structured content plus a JSON text block, as 1.x did
+        text = types.TextContent(type="text", text=json.dumps(data, indent=2))
+        return types.CallToolResult(content=[text], structured_content=data)
+    except Exception as exc:  # error boundary: 2.x no longer turns exceptions into is_error results
+        log.exception("tool %s failed", params.name)
+        return types.CallToolResult(content=[types.TextContent(type="text", text=f"{params.name} failed: {exc}")], is_error=True)
+
+
+async def _track(ctx, call_next):
+    global _session
+    _session = ctx.session  # a proxy over the connection: still usable by notify() after the handler returns
+    return await call_next(ctx)
+
+
 async def serve(read, write) -> None:
-    """Run the MCP server on a pair of message streams."""
-    server = Server("open-talk")
+    """Run the MCP server on a pair of message streams; serves both protocol eras."""
+    global _session
 
-    @server.list_tools()
-    async def list_tools():
-        return [spec for spec, _ in TOOLS.values()]
+    async def list_tools(ctx, params):
+        return types.ListToolsResult(tools=[spec for spec, _ in TOOLS.values()])
 
-    @server.call_tool()
-    async def call_tool(name: str, arguments: dict):
-        try:
-            return await TOOLS[name][1](**arguments)
-        except Exception as exc:  # error boundary: a failing tool never kills the server
-            log.exception("tool %s failed", name)
-            text = types.TextContent(type="text", text=f"{name} failed: {exc}")
-            return types.CallToolResult(content=[text], isError=True)
+    async def handle(fn, ctx, params):  # MCP types drop unknown fields: hand over the raw params, not `params`
+        await fn(dict(ctx.params or {}))
 
-    # The SDK session validates incoming notifications against the closed set of
-    # standard MCP methods and drops anything else, so custom-method notifications
-    # are dispatched here, before the session sees them. Handlers run inline to
-    # keep message order, so they must return quickly (enqueue, do not process).
-    sdk_read_w, sdk_read = anyio.create_memory_object_stream(0)
-
-    async def route_notifications():
-        async with read, sdk_read_w:
-            async for msg in read:
-                root = msg.message.root if isinstance(msg, SessionMessage) else None
-                if isinstance(root, types.JSONRPCNotification) and root.method in NOTIFICATIONS:
-                    try:
-                        await NOTIFICATIONS[root.method](root.params or {})
-                    except Exception:
-                        log.exception("notification handler %s failed", root.method)
-                else:
-                    await sdk_read_w.send(msg)
-
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(route_notifications)
-        await server.run(sdk_read, write, server.create_initialization_options())
-        tg.cancel_scope.cancel()
+    server = Server("open-talk", on_list_tools=list_tools, on_call_tool=_call_tool)
+    for method, fn in NOTIFICATIONS.items():
+        server.add_notification_handler(method, types.NotificationParams, partial(handle, fn))
+    server.middleware.append(_track)
+    try:
+        await server.run(read, write, server.create_initialization_options())
+    finally:
+        _session = None
 
 
 class JsonFormatter(logging.Formatter):
@@ -106,8 +126,8 @@ def main() -> None:
 
     async def run() -> None:
         async with stdio_server() as (read, write):
-            # stdio_server already holds the real stdout: a stray print() elsewhere
-            # must go to stderr, not into the JSON-RPC stream.
+            # 2.x already points fd 1 at stderr while serving (raw writes and children are safe), but a
+            # buffered print() is only flushed at exit, after fd 1 is restored: onto the real stdout.
             sys.stdout = sys.stderr
             await serve(read, write)
 
