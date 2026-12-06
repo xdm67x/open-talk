@@ -13,6 +13,7 @@ class FakeEngine(SpeechEngine):
 
     def __init__(self):
         self._emit, self._fed = None, 0  # callback; samples received so far (the capture clock behind t_ms)
+        self.interrupts = 0  # calls to interrupt()
 
     def start(self, session, on_event) -> None:
         self._emit = on_event
@@ -28,6 +29,9 @@ class FakeEngine(SpeechEngine):
 
     def open_audio_stream(self, format) -> AudioStream:
         return SimpleNamespace(write=lambda pcm: self._emit(AudioOut(pcm)), close=lambda: None)
+
+    def interrupt(self) -> None:
+        self.interrupts += 1  # nothing outlives a call: speak_text and stream writes emit synchronously in their caller
 
     def close(self) -> None:
         pass

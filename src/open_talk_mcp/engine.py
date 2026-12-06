@@ -34,7 +34,7 @@ class AudioStream(Protocol):
 
 
 class SpeechEngine(ABC):
-    """A speech provider. feed_pcm is called from the session's audio thread, the other methods from the event loop;
+    """A speech provider. feed_pcm and interrupt are called from the session's audio thread, the other methods from the event loop;
     on_event may be called from any thread between start and close. Every method must return promptly (load models
     and synthesize off the caller's thread). An exception becomes a voice/error with a generic message, never a crash.
     Audio out is PCM int16 mono 16 kHz: a TTS at another rate (Kokoro is 24 kHz) converts inside the provider.
@@ -55,6 +55,12 @@ class SpeechEngine(ABC):
     @abstractmethod
     def open_audio_stream(self, format: AudioFormat) -> AudioStream:
         """Accept audio produced by the agent itself; it comes back out as AudioOut events."""
+
+    def interrupt(self) -> None:
+        """Barge-in: cancel any synthesis in progress and drop any audio not yet emitted. Idempotent, returns promptly,
+        callable from any thread. After it returns NO audio belonging to a request made before the call may be emitted.
+        The default does nothing, so a provider that cannot cancel keeps working (the session then mutes its stale audio).
+        """
 
     @abstractmethod
     def close(self) -> None:

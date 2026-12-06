@@ -22,6 +22,7 @@ import anyio
 from open_talk_mcp import audio, processing, protocol, server
 from open_talk_mcp.aec import EchoCanceller
 from open_talk_mcp.engine import AudioOut, Transcript
+from open_talk_mcp.playback import PlaybackController
 from open_talk_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
 from open_talk_mcp.protocol import ContractError, parse
 from open_talk_mcp.providers.fake import FakeEngine
@@ -64,7 +65,7 @@ class Session:
         self.args, self.device_in, self.device_out = args, device_in, device_out  # devices resolved to ids, None = default
         self.latency = {stage: deque(maxlen=LATENCY_WINDOW) for stage in STAGES}
         self.events, self.seq, self.dropped_events = [], 0, 0
-        self.streams = {}  # handle -> SimpleNamespace(chunks, closed, dropped, sink): sink is the engine's AudioStream
+        self.streams = {}  # handle -> SimpleNamespace(chunks, closed, dropped, sink, stale): sink is the engine's AudioStream
         self.voice = None  # the Voice pipeline, set by SessionManager.start
         self._wake = anyio.Event()
 
@@ -197,7 +198,7 @@ class SessionManager:
         session = self.get(session_id)
         sink = session.voice.open_stream(format)
         handle = secrets.token_hex(8)
-        session.streams[handle] = SimpleNamespace(chunks=deque(), closed=False, dropped=0, sink=sink)
+        session.streams[handle] = SimpleNamespace(chunks=deque(), closed=False, dropped=0, sink=sink, stale=False)
         return handle
 
     def _stream(self, handle: str):
@@ -208,7 +209,8 @@ class SessionManager:
 
     def on_chunk(self, params: dict) -> None:
         """voice/stream_audio_chunk. Synchronous on purpose (handlers run concurrently, so chunk order depends on the
-        append happening before any await) and never raises. A full buffer rejects the new chunk, counted."""
+        append happening before any await) and never raises. A full buffer rejects the new chunk, counted, and so does
+        a stream that was open at a barge-in (`stale`): the agent opens a new one for its next utterance."""
         with self.reporting(reraise=False):
             msg = parse(protocol.StreamChunk, params)
             stream = self._stream(msg.handle)
@@ -218,7 +220,7 @@ class SessionManager:
                 raise ContractError("invalid_audio", "pcm_base64 is not valid base64") from None
             if len(pcm) % 2:
                 raise ContractError("invalid_audio", "pcm must be whole 16-bit samples")
-            if len(stream.chunks) >= STREAM_CHUNKS:
+            if stream.stale or len(stream.chunks) >= STREAM_CHUNKS:
                 stream.dropped += 1
             else:
                 stream.chunks.append(pcm)
@@ -236,8 +238,11 @@ class Voice:
     anything it or the engine publishes hops to the event loop (_post), where emit must run.
     Frames: capture -> AEC (if aec) -> ProcessingCore -> engine, which hears post-AEC, pre-noise-suppression audio. v1
     accepts `noise_suppression` and `vad.aggressiveness` but cannot apply them: ProcessingCore has no switch for either.
-    Playback: what AudioEngine.play() refuses waits in `backlog`, retried every pump tick; what it accepted is copied to
-    `_reference` and released to the AEC as AudioEngine.position advances. Barge-in (#10) must clear both with the queue.
+    Playback: `playback` (PlaybackController) holds the backlog and the AEC reference; the pump retries it every tick.
+    Barge-in (SpeechStart while playback.is_playing), in the pump thread, before the new speech reaches the engine:
+    playback.stop(), engine.interrupt() (a failure is a generic engine_error), drop what the agent streamed and the
+    chunks it still sends on those streams (until it opens a new one), emit voice/interrupt_detected once.
+    Engine audio is muted from the stop until the agent's next speak/open_stream: a belt to interrupt()'s braces.
     Errors: logged in full, sent as voice/error with a stable code and fixed text (ERRORS), once per code per
     ERROR_COOLDOWN_S. A new AudioEngine.last_error also ends the session.
 
@@ -262,10 +267,7 @@ class Voice:
         self.core = ProcessingCore()
         self.tracker = SpeakerTracker() if session.args.diarization else None
         self.speaker = "speaker_0"  # current speaker, and the baseline: the first segment is not a "change"
-        self.backlog = bytearray()  # engine audio the playback queue refused, oldest first
-        self._offer = self.audio.playback_queue.maxsize * audio.FRAME_BYTES
-        self._reference, self._released = bytearray(), 0  # accepted audio not yet given to the AEC; samples already given
-        self._lock = threading.Lock()  # backlog, _reference, and the turn stamps used by _play
+        self.playback = PlaybackController(self.audio, self.aec and self.aec.set_reference, self._first_audio)
         self._ring, self._segment, self._speaking = deque(maxlen=PRE_ROLL_FRAMES), bytearray(), False
         self._t_end = self._t_final = self._t_reply = None  # turn stamps: SpeechEnd, final transcript, agent reply
         self._reported, self._seen_error, self.closed = {}, None, False
@@ -313,6 +315,7 @@ class Voice:
             self.manager.record(CLIENT, (now - self._t_final) * 1000)
             self._t_final = None
         self._t_reply = now
+        self.playback.expect_audio()  # before the call: a synchronous engine emits its audio inside it
         try:
             return call()
         except Exception:
@@ -338,10 +341,10 @@ class Voice:
 
     def _tick(self) -> None:
         """Each capture frame period: retry the backlog, move agent stream chunks in, pace the AEC reference, watch the device."""
-        self._try("audio_error", self._play)
+        self._try("audio_error", self.playback.play)
         self._try("engine_error", self._drain_streams)
         if self.aec:
-            self._try("aec_error", self._release_reference)
+            self._try("aec_error", self.playback.release_reference)
         error = self.audio.last_error
         if error is not None and error is not self._seen_error:
             self._seen_error = error
@@ -358,7 +361,8 @@ class Voice:
         events = self._try("processing_error", self.core.process, frame, default=[])
         t2 = time.perf_counter()
         ends = any(isinstance(e, SpeechEnd) for e in events)
-        if any(isinstance(e, SpeechStart) for e in events):
+        if start := next((e for e in events if isinstance(e, SpeechStart)), None):
+            self._try("audio_error", self._barge_in, start)  # whatever it does, the new speech still reaches the engine
             self._speaking, self._segment, chunk = True, bytearray(), b"".join(self._ring)  # the ring ends with this frame
         elif self._speaking:
             chunk = frame
@@ -374,6 +378,20 @@ class Voice:
                 self._track_speaker(bytes(self._segment))
         self._try("engine_error", self.engine.feed_pcm, chunk, ends)
 
+    def _barge_in(self, start: SpeechStart) -> None:
+        """The user speaks over the agent: cut its audio first, then tell the engine and the agent. Does nothing unless
+        the agent is playing. Synchronous in the pump thread, no wait: the cut costs the SpeechStart frame plus one flush."""
+        if not self.playback.is_playing:
+            return
+        self.playback.stop()
+        self._try("engine_error", self.engine.interrupt)
+        for stream in list(self.session.streams.values()):
+            stream.chunks.clear()
+            stream.stale = True
+        self._t_end = None  # the turn this reply answered is over: a later reply is no end_to_end sample of it
+        # t_ms: the frame that fired SpeechStart (not the onset), on the capture clock
+        self._post(self.manager.emit, "interrupt_detected", {"session_id": self.session.id, "t_ms": start.frame * processing.FRAME_MS})
+
     def _track_speaker(self, segment: bytes) -> None:
         label = self._try("speaker_error", self.tracker.on_segment, segment, default=self.speaker)
         if label != self.speaker:
@@ -383,40 +401,21 @@ class Voice:
     def _drain_streams(self) -> None:
         """Hand buffered agent stream chunks to the engine while the backlog is short; close a drained, closed stream's sink."""
         for stream in list(self.session.streams.values()):
-            while stream.sink and stream.chunks and len(self.backlog) < MAX_BACKLOG:
+            while stream.sink and stream.chunks and len(self.playback.backlog) < MAX_BACKLOG:
                 stream.sink.write(stream.chunks.popleft())
             if stream.sink and stream.closed and not stream.chunks:
                 sink, stream.sink = stream.sink, None
                 sink.close()
 
-    def _release_reference(self) -> None:
-        with self._lock:
-            n = min(self.audio.position - self._released, len(self._reference) // audio.SAMPLE_WIDTH)
-            chunk = bytes(self._reference[: n * audio.SAMPLE_WIDTH])
-            del self._reference[: len(chunk)]
-        if chunk:
-            self._released += n
-            self.aec.set_reference(chunk)
-
-    def _play(self, pcm: bytes = b"") -> None:
-        """Offer the backlog (after `pcm`) to the playback queue, keep what it refuses, stamp the first accepted audio."""
-        if len(pcm) % audio.SAMPLE_WIDTH:
-            raise ValueError("engine audio must be whole 16-bit samples")
-        with self._lock:
-            self.backlog += pcm
-            accepted = self.audio.play(bytes(self.backlog[: self._offer]))
-            if not accepted:
-                return
-            if self.aec:
-                self._reference += self.backlog[:accepted]
-            del self.backlog[:accepted]
-            now = time.perf_counter()
-            if self._t_reply is not None:
-                self.manager.record(FIRST_AUDIO, (now - self._t_reply) * 1000)
-                self._t_reply = None
-            if self._t_end is not None:
-                self.manager.record(END_TO_END, (now - self._t_end) * 1000)
-                self._t_end = None
+    def _first_audio(self) -> None:
+        """PlaybackController.on_accept, under its lock: stamp the first accepted audio of the turn."""
+        now = time.perf_counter()
+        if self._t_reply is not None:
+            self.manager.record(FIRST_AUDIO, (now - self._t_reply) * 1000)
+            self._t_reply = None
+        if self._t_end is not None:
+            self.manager.record(END_TO_END, (now - self._t_end) * 1000)
+            self._t_end = None
 
     def _on_event(self, event) -> None:
         """The engine's callback."""
@@ -426,7 +425,7 @@ class Voice:
             if isinstance(event, Transcript):
                 self._post(self._transcript, event)
             elif isinstance(event, AudioOut):
-                self._play(event.pcm)
+                self.playback.play(event.pcm)
         except Exception as exc:  # noqa: BLE001 - the engine is third-party code
             self._post(self._report, "engine_error", exc)
 
