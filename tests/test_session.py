@@ -13,6 +13,7 @@ from open_talk_mcp.session import (
     MAX_EVENTS,
     STAGES,
     STREAM_CHUNKS,
+    Voice,
     load_config,
     sessions,
 )
@@ -41,7 +42,11 @@ GOOD = {  # one valid payload per schema of the contract
 def idle_manager(monkeypatch):
     monkeypatch.setattr(sessions, "session", None)
     monkeypatch.setattr(sessions, "config", load_config({}))
+    monkeypatch.setattr(sessions, "audio_factory", audio.MockFactory())  # a started session must never open a real device
     monkeypatch.setattr(audio, "device_list", lambda: DEVICES)
+    yield
+    if sessions.session:
+        sessions.stop(sessions.session.id)  # end its pump thread
 
 
 async def call(request, name, **args):
@@ -98,7 +103,7 @@ async def test_session_lifecycle_start_status_stop(era):
     async with connected(era) as (request, _, _):
         err, started = await call(request, "voice_session_start", device_in="Test Mic", device_out=2)
         sid = started["session_id"]
-        assert not err and started["wired"] is False
+        assert not err
         assert "already active" in (await call(request, "voice_session_start"))[1]  # one active session only
         assert not (await call(request, "voice_speak_text", session_id=sid, text="hello"))[0]  # contract-shaped stub
         sessions.record(END_TO_END, 412.34)
@@ -201,12 +206,12 @@ async def test_event_queue_never_drops_a_final_transcript_or_an_error():
 
 
 @pytest.mark.parametrize("era", ERAS)
-async def test_stream_chunks_are_buffered_in_order_and_bad_ones_emit_voice_error(era):
+async def test_stream_chunks_are_buffered_in_order_and_bad_ones_emit_voice_error(era, monkeypatch):
+    monkeypatch.setattr(Voice, "_drain_streams", lambda self: None)  # this test is about the buffer: the pump would play the chunks
     async with connected(era) as (request, notify, _):
         sid = await start(request)
         _, opened = await call(request, "voice_stream_audio_open", session_id=sid, format=FORMAT)
         handle = opened["handle"]
-        assert opened["wired"] is False
         for i in range(STREAM_CHUNKS + 6):  # numbered chunks, 6 more than the buffer holds
             await notify("voice/stream_audio_chunk", {"handle": handle, "pcm_base64": base64.b64encode(i.to_bytes(2, "little")).decode()})
         await notify("voice/stream_audio_chunk", {"handle": "nope", "pcm_base64": "AAA="})
