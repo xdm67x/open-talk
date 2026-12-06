@@ -1,0 +1,192 @@
+"""Audio I/O: PCM 16 kHz 16-bit mono capture and playback through bounded queues.
+
+Entry points: device_list(), AudioEngine (start/stop, capture_queue, play, clear_playback,
+position), MockFactory (the hardware-free test seam) and AudioError.
+"""
+
+import contextlib
+import logging
+import queue
+
+log = logging.getLogger("open_talk_mcp.audio")
+
+RATE = 16_000
+SAMPLE_WIDTH = 2  # bytes: int16, mono
+# 20 ms: the low end of the 20-30 ms contract, which keeps barge-in latency (one
+# frame + one queue flush) well under 100 ms and is a valid frame size for VAD.
+FRAME_SAMPLES = RATE * 20 // 1000  # 320
+FRAME_BYTES = FRAME_SAMPLES * SAMPLE_WIDTH  # 640
+
+
+def _drain(q: queue.Queue) -> None:
+    with contextlib.suppress(queue.Empty):
+        while True:
+            q.get_nowait()
+
+
+class AudioError(Exception):
+    """A device could not be opened or started (including: it refuses 16 kHz)."""
+
+
+def device_list() -> list[dict]:
+    """One record per device and direction ("input"/"output"); a duplex device yields two.
+
+    Returns [] when PortAudio is missing or fails, so callers never crash on a headless host.
+    """
+    try:
+        import sounddevice as sd
+
+        devices = list(sd.query_devices())
+    except Exception:
+        log.warning("audio device enumeration failed", exc_info=True)
+        return []
+    return [
+        {"id": d["index"], "name": d["name"], "direction": way, "default_samplerate": d["default_samplerate"]}
+        for d in devices
+        for way in ("input", "output")
+        if d[f"max_{way}_channels"] > 0
+    ]
+
+
+def sounddevice_factory(direction, device, callback):
+    """Default factory: a PortAudio raw stream, 16 kHz mono int16, 20 ms blocks."""
+    import sounddevice as sd  # lazy: this module must import where PortAudio is missing
+
+    cls = sd.RawInputStream if direction == "input" else sd.RawOutputStream
+    return cls(samplerate=RATE, channels=1, dtype="int16", blocksize=FRAME_SAMPLES, device=device, callback=callback)
+
+
+class AudioEngine:
+    """Capture and playback streams bridged to thread-safe bounded queues.
+
+    Overflow policy, the one real design choice here:
+    - capture: drop OLDEST. Audio older than a second is worthless to a real-time
+      pipeline, and dropping the head keeps latency bounded; the loss is counted in
+      `dropped_frames`.
+    - playback: reject NEWEST. `play()` returns how many bytes it accepted and the
+      producer retries the rest (backpressure). Dropping queued speech would clip words
+      and desync the AEC reference, which is the stream of audio that really played.
+    """
+
+    def __init__(self, factory=sounddevice_factory, capture_frames=50, playback_frames=250):
+        self._factory = factory  # factory(direction, device, callback) -> stream with start()/close()
+        self._streams = []
+        self._pending = bytearray()  # playback bytes taken from the queue, not yet played
+        self.position = 0  # samples of queued audio handed to the device (silence excluded): AEC reference clock
+        self.capture_queue = queue.Queue(capture_frames)
+        self.playback_queue = queue.Queue(playback_frames)
+        self.dropped_frames = 0
+        self.last_error = None  # last exception caught inside a callback
+
+    def start(self, device_in=None, device_out=None) -> None:
+        """Open and start both streams; on any failure close what was opened and raise AudioError."""
+        if self._streams:
+            raise AudioError("audio engine already started")
+        self.position = self.dropped_frames = 0
+        self.last_error = None
+        self.clear_playback()
+        _drain(self.capture_queue)
+        try:
+            for direction, device, callback in (
+                ("input", device_in, self._on_input),
+                ("output", device_out, self._on_output),
+            ):
+                stream = self._factory(direction, device, callback)
+                self._streams.append(stream)
+                stream.start()
+        except Exception as exc:
+            self.stop()
+            raise AudioError(f"cannot start 16 kHz mono {direction} stream on device {device!r}: {exc}") from exc
+
+    def stop(self) -> None:
+        """Close every stream (aborting pending buffers) so the devices are released. Never raises."""
+        streams, self._streams = self._streams, []
+        for stream in streams:
+            try:
+                stream.close()
+            except Exception:
+                log.warning("closing audio stream failed", exc_info=True)
+
+    def play(self, pcm: bytes) -> int:
+        """Queue 16-bit mono PCM without blocking; returns bytes accepted (< len(pcm) if the queue is full)."""
+        if len(pcm) % SAMPLE_WIDTH:
+            raise ValueError("PCM must be whole 16-bit samples")
+        accepted = 0
+        for i in range(0, len(pcm), FRAME_BYTES):
+            try:
+                self.playback_queue.put_nowait(pcm[i : i + FRAME_BYTES])
+            except queue.Full:
+                break
+            accepted += len(pcm[i : i + FRAME_BYTES])
+        return accepted
+
+    def clear_playback(self) -> None:
+        """Drop all queued audio; the device falls silent within one block."""
+        self._pending.clear()
+        _drain(self.playback_queue)
+
+    # PortAudio calls these on a real-time thread: never block, never raise.
+    def _on_input(self, indata, frames, _time, status):
+        try:
+            frame = bytes(indata)
+            try:
+                self.capture_queue.put_nowait(frame)
+            except queue.Full:
+                self.dropped_frames += 1
+                with contextlib.suppress(queue.Empty):
+                    self.capture_queue.get_nowait()
+                self.capture_queue.put_nowait(frame)
+        except Exception as exc:  # noqa: BLE001 - a raise would crash the PortAudio thread
+            self.last_error = exc
+
+    def _on_output(self, outdata, frames, _time, status):
+        want = frames * SAMPLE_WIDTH
+        try:
+            while len(self._pending) < want:
+                self._pending += self.playback_queue.get_nowait()
+        except queue.Empty:
+            pass
+        except Exception as exc:  # noqa: BLE001 - a raise would crash the PortAudio thread
+            self.last_error = exc
+        chunk = bytes(self._pending[:want])
+        del self._pending[: len(chunk)]
+        outdata[:] = chunk.ljust(want, b"\0")  # underrun plays silence
+        self.position += len(chunk) // SAMPLE_WIDTH
+
+
+class MockStream:
+    """Stands in for a PortAudio stream: tests drive its callback by hand."""
+
+    def __init__(self, callback):
+        self._callback = callback
+        self.closed = False
+
+    def start(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    def feed(self, frame: bytes) -> None:
+        """Input stream: deliver one captured frame to the engine."""
+        self._callback(frame, len(frame) // SAMPLE_WIDTH, None, None)
+
+    def pull(self, frames: int = FRAME_SAMPLES) -> bytes:
+        """Output stream: ask the engine for one block, as the sound card would."""
+        out = bytearray(frames * SAMPLE_WIDTH)
+        self._callback(out, frames, None, None)
+        return bytes(out)
+
+
+class MockFactory:
+    """Drop-in for `sounddevice_factory`; `refuse` ("input"/"output") simulates a device rejecting 16 kHz."""
+
+    def __init__(self, refuse=None):
+        self.refuse = refuse
+        self.streams = []  # in creation order: input, output
+
+    def __call__(self, direction, device, callback):
+        if direction == self.refuse:
+            raise RuntimeError("Invalid sample rate [PaErrorCode -9997]")
+        self.streams.append(MockStream(callback))
+        return self.streams[-1]
