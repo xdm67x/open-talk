@@ -155,3 +155,24 @@ async def test_refusals_and_missing_models_are_voice_errors_without_paths_and_th
         assert [(n.params["code"], n.params["message"]) for n in inbox if n.method == "voice/error"] == [(c, m) for _, _, c, m in cases]
         config["engine"] = None  # the default: the fake engine
         assert not (await call(request, "voice_session_start", aec=False))[0]
+
+
+def test_text_with_nothing_pronounceable_is_a_client_error_not_silence(models):
+    with running("en") as (engine, events):
+        for text in ("...", "?! \n …", "-"):
+            with pytest.raises(ContractError, match="nothing to say") as error:
+                engine.speak_text(text)
+            assert error.value.code == "empty_text"
+        engine.speak_text("Hello.")  # the engine is unaffected
+        assert next_of(events, AudioOut).pcm
+
+
+async def test_a_reply_with_nothing_to_say_is_a_tool_error_and_the_session_does_not_wait_for_audio(devices, models, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(sessions, "config", load_config({"OPEN_TALK_ENGINE": "pipeline_local"}))
+    async with connected() as (request, _, _):
+        sid = (await call(request, "voice_session_start", aec=False))[1]["session_id"]
+        err, text = await call(request, "voice_speak_text", session_id=sid, text="...")
+        assert err and "nothing to say" in text
+        assert not sessions.session.voice.playback.is_playing  # no audio is coming: the user's next speech is not a barge-in
+        [event] = await events_until(request, sid, "error")
+        assert event["payload"]["code"] == "empty_text"

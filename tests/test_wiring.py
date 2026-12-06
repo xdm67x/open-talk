@@ -9,7 +9,7 @@ from test_session import call, received
 from open_talk_mcp import audio
 from open_talk_mcp import session as session_mod
 from open_talk_mcp.audio import FRAME_BYTES
-from open_talk_mcp.processing import SpeechEnd, SpeechStart
+from open_talk_mcp.processing import FRAME_MS, ProcessingCore, SpeechEnd, SpeechStart
 from open_talk_mcp.providers.fake import TRANSCRIPT, FakeEngine
 from open_talk_mcp.session import ERRORS, STAGES, load_config, sessions
 
@@ -32,11 +32,25 @@ def devices(monkeypatch):
 class LoudFrameCore:
     """Stands in for ProcessingCore: a segment is a run of non-silent frames (the real VAD is exercised once)."""
 
-    speaking = False
+    speaking, frames = False, 0
 
     def process(self, frame):
+        index, self.frames = self.frames, self.frames + 1  # the frame index of the real core
         was, self.speaking = self.speaking, any(frame)
-        return [SpeechStart(0) if self.speaking else SpeechEnd(0)] if was != self.speaking else []
+        return [SpeechStart(index) if self.speaking else SpeechEnd(index)] if was != self.speaking else []
+
+
+def spied_core(monkeypatch):
+    """The real ProcessingCore, logging every event it returns."""
+    seen = []
+
+    class SpiedCore(ProcessingCore):
+        def process(self, frame):
+            seen.extend(events := super().process(frame))
+            return events
+
+    monkeypatch.setattr(session_mod, "ProcessingCore", SpiedCore)
+    return seen
 
 
 def feed(mic, samples):
@@ -54,13 +68,17 @@ async def events_until(request, sid, type_, n=1):
     return seen
 
 
-async def test_scripted_turn_reaches_the_client_the_playback_queue_and_every_latency_stage(devices):
+async def test_scripted_turn_reaches_the_client_the_playback_queue_and_every_latency_stage(devices, monkeypatch):
+    seen = spied_core(monkeypatch)
     async with connected() as (request, _, inbox):
         sid = (await call(request, "voice_session_start", aec=False))[1]["session_id"]
-        feed(devices.streams[0], speech(20) + silence(25))  # the real ProcessingCore: speech, then the silence that ends it
+        # the real ProcessingCore: leading silence (never fed to the engine), speech, then the silence that ends it
+        feed(devices.streams[0], silence(30) + speech(20) + silence(25))
         [event] = await events_until(request, sid, "transcript")
         payload = dict(event["payload"])
-        assert payload.pop("t_ms") > 0 and payload == {"session_id": sid, "text": TRANSCRIPT, "is_final": True, "speaker": "speaker_0"}
+        [end] = [e for e in seen if isinstance(e, SpeechEnd)]
+        assert payload.pop("t_ms") == end.frame * FRAME_MS > 30 * FRAME_MS  # the capture time of the SpeechEnd, not the engine's count
+        assert payload == {"session_id": sid, "text": TRANSCRIPT, "is_final": True, "speaker": "speaker_0"}
         await received(request, inbox, 1)  # the same payload as a notification
         assert [(n.method, n.params) for n in inbox] == [("voice/transcript", event["payload"])]
 

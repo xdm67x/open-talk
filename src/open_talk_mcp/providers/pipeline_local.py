@@ -113,7 +113,7 @@ class PipelineLocalEngine(SpeechEngine):
         self._lock = threading.Lock()  # guards _gen and every audio emission: see interrupt()
         self._gen = 0
         self._stt_jobs, self._tts_jobs = queue.SimpleQueue(), queue.SimpleQueue()
-        self._utterance, self._fed = bytearray(), 0  # buffered speech; samples fed since start (the capture clock)
+        self._utterance, self._fed = bytearray(), 0  # buffered speech; samples fed since start (its informational t_ms)
         self._threads, self._closed = [], False
 
     def start(self, session, on_event) -> None:
@@ -149,6 +149,8 @@ class PipelineLocalEngine(SpeechEngine):
         self._ready()
         sid = self._sid(voice_id)
         sentences = [s.strip() for s in SENTENCES.split(text) if any(c.isalnum() for c in s)]
+        if not sentences:  # e.g. "...": nothing would be synthesized, and the session would wait for audio that never comes
+            raise ContractError("empty_text", "nothing to say: the text has no pronounceable sentence")
         with self._lock:  # one generation for the whole request: an interrupt in between drops all of it
             for sentence in sentences:
                 self._tts_jobs.put((self._gen, sentence, sid))

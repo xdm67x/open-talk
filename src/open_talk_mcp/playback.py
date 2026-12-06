@@ -42,6 +42,13 @@ class PlaybackController:
         with self._lock:
             self._awaiting, self._muted = True, False
 
+    def cancel_expect(self) -> None:
+        """The reply produced no audio (the engine call failed): stop counting as playing because of it. No condition
+        needed: the first accepted audio already cleared the flag, and audio queued or in the backlog still counts.
+        Does not mute and does not touch that audio."""
+        with self._lock:
+            self._awaiting = False
+
     def play(self, pcm: bytes = b"") -> None:
         """Queue `pcm` behind the backlog and offer the backlog to the playback queue. Dropped while muted."""
         if len(pcm) % SAMPLE_WIDTH:

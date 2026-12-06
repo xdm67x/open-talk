@@ -12,7 +12,7 @@ class FakeEngine(SpeechEngine):
     """A fixed final transcript per end-of-speech chunk, a silent 20 ms frame per character spoken, streams played as is."""
 
     def __init__(self):
-        self._emit, self._fed = None, 0  # callback; samples received so far (the capture clock behind t_ms)
+        self._emit, self._fed = None, 0  # callback; samples received so far (behind its informational t_ms)
         self.interrupts = 0  # calls to interrupt()
 
     def start(self, session, on_event) -> None:
