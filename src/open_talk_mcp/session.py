@@ -1,6 +1,6 @@
-"""Session lifecycle, event queue, latency metrics and inbound stream buffers (no audio: that is #8).
+"""Session lifecycle, event queue, latency metrics, inbound stream buffers and the per-session audio pipeline.
 
-Entry points: `sessions` (the SessionManager singleton), SessionManager.emit / record, STAGES.
+Entry points: `sessions` (the SessionManager singleton), SessionManager.emit / record, STAGES, Voice.
 """
 
 import asyncio
@@ -8,7 +8,10 @@ import base64
 import json
 import logging
 import os
+import queue
 import secrets
+import threading
+import time
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,17 +19,30 @@ from types import SimpleNamespace
 
 import anyio
 
-from open_talk_mcp import audio, protocol, server
+from open_talk_mcp import audio, processing, protocol, server
+from open_talk_mcp.aec import EchoCanceller
+from open_talk_mcp.engine import AudioOut, Transcript
+from open_talk_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
 from open_talk_mcp.protocol import ContractError, parse
+from open_talk_mcp.providers.fake import FakeEngine
+from open_talk_mcp.speaker import SpeakerTracker
 
 log = logging.getLogger("open_talk_mcp.session")
 
-# Latency stages of one turn in pipeline order; END_TO_END is the figure of the whole turn.
+# Latency stages of one turn in pipeline order; END_TO_END is the figure of the whole turn. Voice defines each one.
 CAPTURE, VAD, STT, CLIENT, FIRST_AUDIO, END_TO_END = "capture", "vad", "stt", "client", "first_audio", "end_to_end"
 STAGES = (CAPTURE, VAD, STT, CLIENT, FIRST_AUDIO, END_TO_END)
 LATENCY_WINDOW = 200  # per-turn samples kept per stage
 MAX_EVENTS = 256
 STREAM_CHUNKS = 64  # buffered chunks per inbound audio stream
+TICK_S = 0.02  # pump wake-up when the mic delivers nothing: one capture frame, so playback is still serviced
+# SpeechStart fires START_FRAMES after the onset, the VAD works on 32 ms chunks and a soft attack scores late: keep 200 ms before it
+PRE_ROLL_FRAMES = processing.START_FRAMES + 7
+MAX_SEGMENT_BYTES = 30 * audio.RATE * audio.SAMPLE_WIDTH  # speaker tracking: a segment is kept up to 30 s, which bounds memory
+MAX_BACKLOG = audio.RATE * audio.SAMPLE_WIDTH  # 1 s of audio: agent stream chunks stay buffered (and are counted dropped) beyond it
+ERROR_COOLDOWN_S = 5.0  # a failing frame loop would report 50 times a second: once per code per window
+# code -> the only text a client sees; the detail (model paths, device names) goes to the server log
+ERRORS = {c: f"{c.replace('_', ' ')}, see the server log" for c in ("audio_error", "engine_error", "processing_error", "aec_error", "speaker_error")}
 CONFIG_KEYS = ("stt_model", "tts_model", "voice_id", "device_in", "device_out")
 
 
@@ -48,7 +64,8 @@ class Session:
         self.args, self.device_in, self.device_out = args, device_in, device_out  # devices resolved to ids, None = default
         self.latency = {stage: deque(maxlen=LATENCY_WINDOW) for stage in STAGES}
         self.events, self.seq, self.dropped_events = [], 0, 0
-        self.streams = {}  # handle -> SimpleNamespace(chunks, closed, dropped)
+        self.streams = {}  # handle -> SimpleNamespace(chunks, closed, dropped, sink): sink is the engine's AudioStream
+        self.voice = None  # the Voice pipeline, set by SessionManager.start
         self._wake = anyio.Event()
 
     def push(self, type: str, payload: dict) -> None:
@@ -79,8 +96,10 @@ class Session:
 class SessionManager:
     """At most one active session. Everything runs on the event loop thread except `record`."""
 
-    def __init__(self, config: dict | None = None):
+    def __init__(self, config: dict | None = None, audio_factory=audio.sounddevice_factory, engine_factory=FakeEngine):
         self.config = load_config() if config is None else config
+        # the injection points: tests pass audio.MockFactory(), ticket #9 passes the real provider's factory
+        self.audio_factory, self.engine_factory = audio_factory, engine_factory
         self.session = None
         self._tasks = set()  # in-flight notify() tasks, referenced until done
 
@@ -103,11 +122,18 @@ class SessionManager:
         device_in = self._device(self.config["device_in"] if args.device_in is None else args.device_in, "input")
         device_out = self._device(self.config["device_out"] if args.device_out is None else args.device_out, "output")
         self.session = Session(args, device_in, device_out)
+        try:
+            self.session.voice = Voice(self, self.session, asyncio.get_running_loop())
+            self.session.voice.start()
+        except Exception:
+            self.session = None  # Voice.start already released whatever it opened
+            raise
         return self.session
 
     def stop(self, session_id: str) -> dict:
         session = self.get(session_id)
         self.session, session.state = None, "stopped"
+        session.voice.stop()
         session.streams.clear()
         session.wake()  # release a pending voice_next_event
         return {"session_id": session.id, "state": session.state}
@@ -167,9 +193,11 @@ class SessionManager:
         """Consume the queued events in order; wait up to timeout_ms for the first one (empty list on timeout)."""
         return await self.get(session_id).wait_events(timeout_ms / 1000)
 
-    def open_stream(self, session_id: str) -> str:
+    def open_stream(self, session_id: str, format: protocol.AudioFormat) -> str:
+        session = self.get(session_id)
+        sink = session.voice.open_stream(format)
         handle = secrets.token_hex(8)
-        self.get(session_id).streams[handle] = SimpleNamespace(chunks=deque(), closed=False, dropped=0)
+        session.streams[handle] = SimpleNamespace(chunks=deque(), closed=False, dropped=0, sink=sink)
         return handle
 
     def _stream(self, handle: str):
@@ -199,6 +227,243 @@ class SessionManager:
         """voice/stream_audio_close: mark the stream closed; its buffered chunks stay readable."""
         with self.reporting(reraise=False):
             self._stream(parse(protocol.StreamClose, params).handle).closed = True
+
+
+class Voice:
+    """The audio pipeline of one session: devices, DSP, engine and the pump thread that joins them.
+
+    Threads: the pump (_run) is the only user of the EchoCanceller, ProcessingCore and SpeakerTracker (not thread-safe);
+    anything it or the engine publishes hops to the event loop (_post), where emit must run.
+    Frames: capture -> AEC (if aec) -> ProcessingCore -> engine, which hears post-AEC, pre-noise-suppression audio. v1
+    accepts `noise_suppression` and `vad.aggressiveness` but cannot apply them: ProcessingCore has no switch for either.
+    Playback: what AudioEngine.play() refuses waits in `backlog`, retried every pump tick; what it accepted is copied to
+    `_reference` and released to the AEC as AudioEngine.position advances. Barge-in (#10) must clear both with the queue.
+    Errors: logged in full, sent as voice/error with a stable code and fixed text (ERRORS), once per code per
+    ERROR_COOLDOWN_S. A new AudioEngine.last_error also ends the session.
+
+    Latency stages (ms, time.perf_counter(), one sample per turn, a turn starts at SpeechEnd; proxies are named):
+    - capture: lag of the SpeechEnd frame (frames queued behind it x 20 ms: a lower bound) + its AEC time. Proxy: the
+      device and driver delay before the callback is unobservable.
+    - vad: ProcessingCore's time on the SpeechEnd frame. Proxy: its endpoint hangover (HANGOVER_FRAMES x 20 ms) is not
+      in this figure, nor in end_to_end.
+    - stt: SpeechEnd (stamped before speaker tracking and the engine's end-of-speech feed) to the first final Transcript
+      reaching the event loop.
+    - client: that final transcript emitted to the agent's reply (voice_speak_text, voice_stream_audio_open): its own time.
+    - first_audio: reply received to the first audio AudioEngine.play() accepted. Proxy: the device buffer after play()
+      is unobservable.
+    - end_to_end: SpeechEnd to that same first accepted audio.
+    Only the first reply of a turn counts; a stage without its start stamp (an agent speaking unprompted) gets no sample.
+    """
+
+    def __init__(self, manager, session, loop):
+        self.manager, self.session, self.loop = manager, session, loop
+        self.audio, self.engine = audio.AudioEngine(manager.audio_factory), None
+        self.aec = EchoCanceller() if session.args.aec else None
+        self.core = ProcessingCore()
+        self.tracker = SpeakerTracker() if session.args.diarization else None
+        self.speaker = "speaker_0"  # current speaker, and the baseline: the first segment is not a "change"
+        self.backlog = bytearray()  # engine audio the playback queue refused, oldest first
+        self._offer = self.audio.playback_queue.maxsize * audio.FRAME_BYTES
+        self._reference, self._released = bytearray(), 0  # accepted audio not yet given to the AEC; samples already given
+        self._lock = threading.Lock()  # backlog, _reference, and the turn stamps used by _play
+        self._ring, self._segment, self._speaking = deque(maxlen=PRE_ROLL_FRAMES), bytearray(), False
+        self._t_end = self._t_final = self._t_reply = None  # turn stamps: SpeechEnd, final transcript, agent reply
+        self._reported, self._seen_error, self.closed = {}, None, False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="open-talk-pump", daemon=True)
+
+    def start(self) -> None:
+        """Open devices and engine, start the pump. On failure release what was opened; raise a generic ContractError."""
+        code = "audio_error"
+        try:
+            self.audio.start(self.session.device_in, self.session.device_out)
+            code = "engine_error"
+            self.engine = self.manager.engine_factory()
+            self.engine.start(self.session, self._on_event)
+        except Exception:
+            log.exception("voice session start failed: %s", code)
+            self.stop()
+            raise ContractError(code, ERRORS[code]) from None
+        self._thread.start()
+        log.info("voice session started: engine=%s aec=%s diarization=%s", type(self.engine).__name__, bool(self.aec), bool(self.tracker))
+
+    def stop(self) -> None:
+        """Idempotent, never raises: end the pump, close the engine, release the devices."""
+        self.closed = True
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2)
+        try:
+            if self.engine:
+                self.engine.close()
+        except Exception:
+            log.exception("engine close failed")
+        self.audio.stop()
+
+    def speak(self, text: str, voice_id: str | None) -> None:
+        self._reply(lambda: self.engine.speak_text(text, voice_id))
+
+    def open_stream(self, format):
+        return self._reply(lambda: self.engine.open_audio_stream(format))
+
+    def _reply(self, call):
+        """The agent answered: stamp the turn, call the engine, turn its failure into a generic ContractError."""
+        now = time.perf_counter()
+        if self._t_final is not None:
+            self.manager.record(CLIENT, (now - self._t_final) * 1000)
+            self._t_final = None
+        self._t_reply = now
+        try:
+            return call()
+        except Exception:
+            log.exception("engine call failed")
+            raise ContractError("engine_error", ERRORS["engine_error"]) from None
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._tick()
+            try:
+                frame = self.audio.capture_queue.get(timeout=TICK_S)
+            except queue.Empty:
+                continue
+            self._try("processing_error", self._process, frame)
+
+    def _try(self, code, fn, *args, default=None):
+        """One pipeline step: a failure is reported under `code` and the step yields `default`; the pump goes on."""
+        try:
+            return fn(*args)
+        except Exception as exc:  # noqa: BLE001 - the pump must outlive any failure
+            self._post(self._report, code, exc)
+            return default
+
+    def _tick(self) -> None:
+        """Each capture frame period: retry the backlog, move agent stream chunks in, pace the AEC reference, watch the device."""
+        self._try("audio_error", self._play)
+        self._try("engine_error", self._drain_streams)
+        if self.aec:
+            self._try("aec_error", self._release_reference)
+        error = self.audio.last_error
+        if error is not None and error is not self._seen_error:
+            self._seen_error = error
+            self._post(self._report, "audio_error", error)
+            self._post(self.manager.stop, self.session.id)  # the devices are suspect: end the session after the voice/error
+
+    def _process(self, frame: bytes) -> None:
+        lag = self.audio.capture_queue.qsize() * processing.FRAME_MS  # frames queued behind this one were captured after it
+        t0 = time.perf_counter()
+        if self.aec:
+            frame = self._try("aec_error", self.aec.process, frame, default=frame)
+        t1 = time.perf_counter()
+        self._ring.append(frame)
+        events = self._try("processing_error", self.core.process, frame, default=[])
+        t2 = time.perf_counter()
+        ends = any(isinstance(e, SpeechEnd) for e in events)
+        if any(isinstance(e, SpeechStart) for e in events):
+            self._speaking, self._segment, chunk = True, bytearray(), b"".join(self._ring)  # the ring ends with this frame
+        elif self._speaking:
+            chunk = frame
+        else:
+            return
+        if self.tracker and len(self._segment) < MAX_SEGMENT_BYTES:
+            self._segment += chunk
+        if ends:
+            self._speaking, self._t_end, self._t_final = False, t2, None
+            self.manager.record(CAPTURE, lag + (t1 - t0) * 1000)
+            self.manager.record(VAD, (t2 - t1) * 1000)
+            if self.tracker:  # before the engine hears the end, so the final transcript carries the right speaker
+                self._track_speaker(bytes(self._segment))
+        self._try("engine_error", self.engine.feed_pcm, chunk, ends)
+
+    def _track_speaker(self, segment: bytes) -> None:
+        label = self._try("speaker_error", self.tracker.on_segment, segment, default=self.speaker)
+        if label != self.speaker:
+            self.speaker = label
+            self._post(self.manager.emit, "speaker_changed", {"session_id": self.session.id, "speaker": label})
+
+    def _drain_streams(self) -> None:
+        """Hand buffered agent stream chunks to the engine while the backlog is short; close a drained, closed stream's sink."""
+        for stream in list(self.session.streams.values()):
+            while stream.sink and stream.chunks and len(self.backlog) < MAX_BACKLOG:
+                stream.sink.write(stream.chunks.popleft())
+            if stream.sink and stream.closed and not stream.chunks:
+                sink, stream.sink = stream.sink, None
+                sink.close()
+
+    def _release_reference(self) -> None:
+        with self._lock:
+            n = min(self.audio.position - self._released, len(self._reference) // audio.SAMPLE_WIDTH)
+            chunk = bytes(self._reference[: n * audio.SAMPLE_WIDTH])
+            del self._reference[: len(chunk)]
+        if chunk:
+            self._released += n
+            self.aec.set_reference(chunk)
+
+    def _play(self, pcm: bytes = b"") -> None:
+        """Offer the backlog (after `pcm`) to the playback queue, keep what it refuses, stamp the first accepted audio."""
+        if len(pcm) % audio.SAMPLE_WIDTH:
+            raise ValueError("engine audio must be whole 16-bit samples")
+        with self._lock:
+            self.backlog += pcm
+            accepted = self.audio.play(bytes(self.backlog[: self._offer]))
+            if not accepted:
+                return
+            if self.aec:
+                self._reference += self.backlog[:accepted]
+            del self.backlog[:accepted]
+            now = time.perf_counter()
+            if self._t_reply is not None:
+                self.manager.record(FIRST_AUDIO, (now - self._t_reply) * 1000)
+                self._t_reply = None
+            if self._t_end is not None:
+                self.manager.record(END_TO_END, (now - self._t_end) * 1000)
+                self._t_end = None
+
+    def _on_event(self, event) -> None:
+        """The engine's callback."""
+        if self.closed:
+            return
+        try:
+            if isinstance(event, Transcript):
+                self._post(self._transcript, event)
+            elif isinstance(event, AudioOut):
+                self._play(event.pcm)
+        except Exception as exc:  # noqa: BLE001 - the engine is third-party code
+            self._post(self._report, "engine_error", exc)
+
+    def _post(self, fn, *args) -> None:
+        """Run fn(*args) on the event loop thread; a failure there is reported, not left to the loop's handler."""
+
+        def run():
+            if self.closed:
+                return
+            try:
+                fn(*args)
+            except Exception as exc:  # noqa: BLE001 - a failure in a loop callback must not reach asyncio's handler
+                self._report("engine_error", exc)
+
+        try:
+            self.loop.call_soon_threadsafe(run)
+        except RuntimeError:  # the loop is closed: nobody left to tell
+            pass
+
+    def _report(self, code: str, exc: Exception) -> None:
+        now = time.monotonic()
+        if now - self._reported.get(code, -ERROR_COOLDOWN_S) < ERROR_COOLDOWN_S:
+            return
+        self._reported[code] = now
+        log.error("%s", code, exc_info=exc)
+        self.manager.emit("error", {"code": code, "message": ERRORS[code], "session_id": self.session.id})
+
+    def _transcript(self, event: Transcript) -> None:
+        now = time.perf_counter()
+        if event.is_final:
+            if self._t_end is not None and self._t_final is None:
+                self.manager.record(STT, (now - self._t_end) * 1000)
+            self._t_final = now
+        self.manager.emit(
+            "transcript",
+            {"session_id": self.session.id, "text": event.text, "is_final": event.is_final, "speaker": self.speaker, "t_ms": event.t_ms},
+        )
 
 
 sessions = SessionManager()

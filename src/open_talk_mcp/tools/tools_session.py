@@ -1,4 +1,4 @@
-"""Every tool and client->server notification of the voice contract, as stubs behind the SessionManager."""
+"""Every tool and client->server notification of the voice contract, thin handlers over the SessionManager."""
 
 import functools
 
@@ -23,8 +23,8 @@ def contract_tool(model):
 
 @contract_tool(p.SessionStart)
 async def voice_session_start(args):
-    """Start the one voice session. Devices: id or exact name, null = default. Stub: no audio is opened yet."""
-    return {"session_id": sessions.start(args).id, "wired": False}
+    """Start the one voice session: opens the devices and the speech engine. Devices: id or exact name, null = default."""
+    return {"session_id": sessions.start(args).id}
 
 
 @contract_tool(p.SessionRef)
@@ -41,18 +41,19 @@ async def voice_session_status(args):
 
 @contract_tool(p.SpeakText)
 async def voice_speak_text(args):
-    """Speak `text` with the server TTS (barge-in aware). Stub: nothing is synthesized yet."""
+    """Speak `text` with the server TTS; returns once the engine has taken it (barge-in is not wired yet)."""
     voice_id = args.voice_id or sessions.config["voice_id"]
-    return {"session_id": sessions.get(args.session_id).id, "voice_id": voice_id, "wired": False}
+    sessions.get(args.session_id).voice.speak(args.text, voice_id)
+    return {"session_id": args.session_id, "voice_id": voice_id}
 
 
 @contract_tool(p.StreamOpen)
 async def voice_stream_audio_open(args):
-    """Open an inbound audio stream for an agent producing its own PCM; stub: the audio is buffered, not played yet.
+    """Open an inbound audio stream for an agent producing its own PCM: the chunks are played and used as echo reference.
 
     Send voice/stream_audio_chunk {handle, pcm_base64} notifications, then voice/stream_audio_close {handle}.
     """
-    return {"session_id": args.session_id, "handle": sessions.open_stream(args.session_id), "wired": False}
+    return {"session_id": args.session_id, "handle": sessions.open_stream(args.session_id, args.format)}
 
 
 @contract_tool(p.NextEvent)
