@@ -2,7 +2,7 @@
 
 Entry points: SpeakerTracker (on_segment, load) and SpeakerError. Labels are speaker_0, speaker_1, ...
 v1 limit: only the previous segment is compared, so the sequence A, B, A yields three labels, not two.
-No network: the sherpa-onnx extractor reads a local NeMo SpeakerNet file, OPEN_TALK_SPEAKER_MODEL or else
+No network: the sherpa-onnx extractor reads a local NeMo SpeakerNet file, PARLEY_SPEAKER_MODEL or else
 <model dir>/nemo_en_speakerverification_speakernet.onnx, which `uv run scripts/download_models.py` fetches.
 """
 
@@ -11,10 +11,10 @@ from pathlib import Path
 
 import numpy as np
 
-from open_talk_mcp.audio import RATE, SAMPLE_WIDTH
+from parley_mcp.audio import RATE, SAMPLE_WIDTH
 
-SPEAKER_MODEL_ENV = "OPEN_TALK_SPEAKER_MODEL"
-MODEL_DIR_ENV = "OPEN_TALK_MODEL_DIR"  # also read by scripts/download_models.py: keep the two defaults identical
+SPEAKER_MODEL_ENV = "PARLEY_SPEAKER_MODEL"
+MODEL_DIR_ENV = "PARLEY_MODEL_DIR"  # also read by scripts/download_models.py: keep the two defaults identical
 MODEL_FILE = "nemo_en_speakerverification_speakernet.onnx"
 # Measured on synthetic voices from 1 s up: the same voice scores 0.79 or more, clearly different voices 0.52 or less
 # (a voice only 10% off in formants scores 0.77, so close voices merge). 0.65 sits between the two.
@@ -28,7 +28,7 @@ class SpeakerError(Exception):
 
 
 def default_model_path() -> Path:
-    model_dir = os.environ.get(MODEL_DIR_ENV) or Path.home() / ".cache" / "open-talk"
+    model_dir = os.environ.get(MODEL_DIR_ENV) or Path.home() / ".cache" / "parley"
     return Path(model_dir) / MODEL_FILE
 
 

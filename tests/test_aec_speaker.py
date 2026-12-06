@@ -5,10 +5,10 @@ import struct
 
 import pytest
 
-from open_talk_mcp.aec import EchoCanceller
-from open_talk_mcp.audio import FRAME_SAMPLES, RATE
-from open_talk_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
-from open_talk_mcp.speaker import SpeakerError, SpeakerTracker
+from parley_mcp.aec import EchoCanceller
+from parley_mcp.audio import FRAME_SAMPLES, RATE
+from parley_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
+from parley_mcp.speaker import SpeakerError, SpeakerTracker
 
 VOWELS = [(730, 1090, 2440), (270, 2290, 3010), (530, 1840, 2480), (300, 870, 2240)]  # formants in Hz
 DELAY_MS = 40  # simulated device round trip, and what the canceller is told

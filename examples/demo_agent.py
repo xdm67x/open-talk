@@ -1,4 +1,4 @@
-"""Demo MCP client: the copy-paste template for plugging any AI agent into the open-talk voice server.
+"""Demo MCP client: the copy-paste template for plugging any AI agent into the parley voice server.
 
 Run from the repo root: `uv run examples/demo_agent.py [turns]` (turns optional, default: until Ctrl-C).
 It launches the server as a subprocess on the default microphone/speaker, opens one voice session,
@@ -7,7 +7,7 @@ brain is respond() below: scripted here, replace it with any local LLM call. Onl
 never audio. The server also sends voice/* notifications with the same payloads, but they are best
 effort; voice_next_event is the reliable path (docs/usage.md has the full contract).
 
-Engine: the subprocess inherits the environment, so `OPEN_TALK_ENGINE=pipeline_local uv run
+Engine: the subprocess inherits the environment, so `PARLEY_ENGINE=pipeline_local uv run
 examples/demo_agent.py` runs real speech (models first: `uv run scripts/download_models.py`);
 the default `fake` engine answers instantly and needs no model.
 """
@@ -64,8 +64,8 @@ async def run(client, turns: int | None = None, start: dict | None = None) -> li
 
 def main() -> None:
     turns = int(sys.argv[1]) if len(sys.argv) > 1 else None
-    # env is passed whole: the stdio transport's default allowlist would drop the OPEN_TALK_* config
-    params = StdioServerParameters(command=sys.executable, args=["-m", "open_talk_mcp"], cwd=ROOT, env=dict(os.environ))
+    # env is passed whole: the stdio transport's default allowlist would drop the PARLEY_* config
+    params = StdioServerParameters(command=sys.executable, args=["-m", "parley_mcp"], cwd=ROOT, env=dict(os.environ))
 
     async def amain() -> None:
         async with Client(params) as client:

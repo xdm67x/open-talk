@@ -9,14 +9,14 @@ from test_server import connected
 from test_session import FORMAT, call, received
 from test_wiring import LoudFrameCore, devices, events_until, spied_core  # noqa: F401
 
-from open_talk_mcp import session as session_mod
-from open_talk_mcp.aec import EchoCanceller
-from open_talk_mcp.audio import FRAME_BYTES, FRAME_SAMPLES
-from open_talk_mcp.engine import AudioOut, Transcript
-from open_talk_mcp.playback import PlaybackController
-from open_talk_mcp.processing import FRAME_MS, SpeechEnd
-from open_talk_mcp.providers.fake import FakeEngine
-from open_talk_mcp.session import PRE_ROLL_FRAMES, Voice, sessions
+from parley_mcp import session as session_mod
+from parley_mcp.aec import EchoCanceller
+from parley_mcp.audio import FRAME_BYTES, FRAME_SAMPLES
+from parley_mcp.engine import AudioOut, Transcript
+from parley_mcp.playback import PlaybackController
+from parley_mcp.processing import FRAME_MS, SpeechEnd
+from parley_mcp.providers.fake import FakeEngine
+from parley_mcp.session import PRE_ROLL_FRAMES, Voice, sessions
 
 pytestmark = [pytest.mark.anyio, pytest.mark.usefixtures("devices")]  # devices: mock audio devices, from test_wiring
 SILENCE = bytes(FRAME_BYTES)

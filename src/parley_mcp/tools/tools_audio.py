@@ -1,5 +1,5 @@
-from open_talk_mcp import audio
-from open_talk_mcp.server import tool
+from parley_mcp import audio
+from parley_mcp.server import tool
 
 
 @tool()

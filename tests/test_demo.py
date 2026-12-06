@@ -14,10 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "examples"))
 
 import demo_agent
 
-from open_talk_mcp import server
-from open_talk_mcp.audio import FRAME_BYTES
-from open_talk_mcp.providers.fake import TRANSCRIPT
-from open_talk_mcp.session import sessions
+from parley_mcp import server
+from parley_mcp.audio import FRAME_BYTES
+from parley_mcp.providers.fake import TRANSCRIPT
+from parley_mcp.session import sessions
 
 pytestmark = pytest.mark.anyio
 server.discover()

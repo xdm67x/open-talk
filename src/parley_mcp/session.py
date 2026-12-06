@@ -19,16 +19,16 @@ from types import SimpleNamespace
 
 import anyio
 
-from open_talk_mcp import audio, processing, protocol, server
-from open_talk_mcp.aec import EchoCanceller
-from open_talk_mcp.engine import AudioOut, Transcript
-from open_talk_mcp.playback import PlaybackController
-from open_talk_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
-from open_talk_mcp.protocol import ContractError, parse
-from open_talk_mcp.providers.fake import FakeEngine
-from open_talk_mcp.speaker import SpeakerTracker
+from parley_mcp import audio, processing, protocol, server
+from parley_mcp.aec import EchoCanceller
+from parley_mcp.engine import AudioOut, Transcript
+from parley_mcp.playback import PlaybackController
+from parley_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
+from parley_mcp.protocol import ContractError, parse
+from parley_mcp.providers.fake import FakeEngine
+from parley_mcp.speaker import SpeakerTracker
 
-log = logging.getLogger("open_talk_mcp.session")
+log = logging.getLogger("parley_mcp.session")
 
 # Latency stages of one turn in pipeline order; END_TO_END is the figure of the whole turn. Voice defines each one.
 CAPTURE, VAD, STT, CLIENT, FIRST_AUDIO, END_TO_END = "capture", "vad", "stt", "client", "first_audio", "end_to_end"
@@ -48,15 +48,15 @@ CONFIG_KEYS = ("engine", "stt_model", "tts_model", "voice_id", "device_in", "dev
 
 
 def load_config(env=None) -> dict:
-    """OPEN_TALK_<KEY> env vars over the optional JSON file named by OPEN_TALK_CONFIG. Never from session arguments."""
+    """PARLEY_<KEY> env vars over the optional JSON file named by PARLEY_CONFIG. Never from session arguments."""
     env = os.environ if env is None else env
     data = {}
-    if path := env.get("OPEN_TALK_CONFIG"):
+    if path := env.get("PARLEY_CONFIG"):
         try:
             data = dict(json.loads(Path(path).read_text()))
         except (OSError, ValueError, TypeError) as exc:  # a bad file must not crash the server; keep its path out of logs
             log.warning("config file ignored: %s", type(exc).__name__)
-    return {k: env.get(f"OPEN_TALK_{k.upper()}", data.get(k)) for k in CONFIG_KEYS}
+    return {k: env.get(f"PARLEY_{k.upper()}", data.get(k)) for k in CONFIG_KEYS}
 
 
 class Session:
@@ -125,10 +125,10 @@ class SessionManager:
         if name == "fake":
             return FakeEngine()
         if name == "pipeline_local":
-            from open_talk_mcp.providers.pipeline_local import PipelineLocalEngine
+            from parley_mcp.providers.pipeline_local import PipelineLocalEngine
 
             return PipelineLocalEngine(self.config.get("stt_model"), self.config.get("tts_model"), self.config.get("voice_id"))
-        raise ValueError(f"unknown engine {name!r}: OPEN_TALK_ENGINE (or `engine` in the config file) must be fake or pipeline_local")
+        raise ValueError(f"unknown engine {name!r}: PARLEY_ENGINE (or `engine` in the config file) must be fake or pipeline_local")
 
     def _device(self, value, way: str):
         if value is None:
@@ -343,7 +343,7 @@ class Voice:
         self._frames = self._end_ms = 0
         self._reported, self._seen_error, self.closed = {}, None, False
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="open-talk-pump", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="parley-pump", daemon=True)
 
     def start(self) -> None:
         """Open devices and engine, start the pump. On failure release what was opened; raise a generic ContractError."""

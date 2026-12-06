@@ -2,9 +2,9 @@
 
 import functools
 
-from open_talk_mcp import protocol as p
-from open_talk_mcp.server import notification, tool
-from open_talk_mcp.session import sessions
+from parley_mcp import protocol as p
+from parley_mcp.server import notification, tool
+from parley_mcp.session import sessions
 
 
 def contract_tool(model):

@@ -2,7 +2,7 @@
 
 Run from the repo root:
   uv run examples/measure_latency.py --ci --turns 10    # CI mode: mock audio devices, server in-process
-  OPEN_TALK_ENGINE=pipeline_local uv run examples/measure_latency.py --turns 20   # real hardware, see docs/usage.md
+  PARLEY_ENGINE=pipeline_local uv run examples/measure_latency.py --turns 20   # real hardware, see docs/usage.md
 
 Each turn is one fresh session (a fresh pipeline: the WebRTC noise suppressor learns a repeated synthetic
 signal and would stop passing it): one synthetic utterance reaches the microphone (fed to the mock stream
@@ -24,9 +24,9 @@ from pathlib import Path
 import anyio
 from mcp import Client
 
-from open_talk_mcp import audio, server
-from open_talk_mcp.audio import FRAME_BYTES, FRAME_SAMPLES, RATE
-from open_talk_mcp.session import STAGES, load_config, sessions
+from parley_mcp import audio, server
+from parley_mcp.audio import FRAME_BYTES, FRAME_SAMPLES, RATE
+from parley_mcp.session import STAGES, load_config, sessions
 
 ROOT = Path(__file__).resolve().parent.parent
 server.discover()  # register the tools on this in-process server
@@ -136,7 +136,7 @@ def main() -> None:
     args = sys.argv[1:]
     ci = "--ci" in args
     turns = int(args[args.index("--turns") + 1]) if "--turns" in args else 10
-    sessions.config = load_config()  # OPEN_TALK_* env: engine, models, devices
+    sessions.config = load_config()  # PARLEY_* env: engine, models, devices
     factory = audio.MockFactory() if ci else None
     if ci:
         sessions.audio_factory = factory

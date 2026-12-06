@@ -2,16 +2,16 @@
 
 Entry points: ProcessingCore (load, process), SpeechStart, SpeechEnd, FRAME_MS and ProcessingError.
 No network: the NS has no model file and the Silero model ships inside the pysilero-vad wheel.
-OPEN_TALK_VAD_MODEL points at another ggml Silero model file instead.
+PARLEY_VAD_MODEL points at another ggml Silero model file instead.
 """
 
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from open_talk_mcp.audio import FRAME_BYTES, RATE, SAMPLE_WIDTH
+from parley_mcp.audio import FRAME_BYTES, RATE, SAMPLE_WIDTH
 
-VAD_MODEL_ENV = "OPEN_TALK_VAD_MODEL"
+VAD_MODEL_ENV = "PARLEY_VAD_MODEL"
 FRAME_MS = FRAME_BYTES // SAMPLE_WIDTH * 1000 // RATE
 _NS_BYTES = RATE // 100 * SAMPLE_WIDTH  # the WebRTC NS only takes 10 ms blocks
 START_PROB, END_PROB = 0.5, 0.35  # Silero's defaults; the lower end threshold stops flicker on word tails

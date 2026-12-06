@@ -8,7 +8,7 @@ from it, so neither side ever waits for the other or calls into the audio engine
 
 import collections
 
-from open_talk_mcp.audio import FRAME_BYTES, RATE, SAMPLE_WIDTH
+from parley_mcp.audio import FRAME_BYTES, RATE, SAMPLE_WIDTH
 
 _BLOCK = RATE // 100 * SAMPLE_WIDTH  # bytes in 10 ms: the WebRTC APM only takes 10 ms blocks
 MAX_REFERENCE_BLOCKS = 100  # 1 s: far above any device round trip; a stalled capture side drops the oldest, not the newest

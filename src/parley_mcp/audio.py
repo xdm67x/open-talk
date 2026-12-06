@@ -9,7 +9,7 @@ import logging
 import queue
 import threading
 
-log = logging.getLogger("open_talk_mcp.audio")
+log = logging.getLogger("parley_mcp.audio")
 
 RATE = 16_000
 SAMPLE_WIDTH = 2  # bytes: int16, mono

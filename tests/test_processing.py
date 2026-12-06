@@ -4,8 +4,8 @@ import struct
 
 import pytest
 
-from open_talk_mcp.audio import FRAME_SAMPLES, RATE
-from open_talk_mcp.processing import (
+from parley_mcp.audio import FRAME_SAMPLES, RATE
+from parley_mcp.processing import (
     HANGOVER_FRAMES,
     VAD_MODEL_ENV,
     ProcessingCore,

@@ -8,7 +8,7 @@ from mcp import Client, types
 from mcp.client.stdio import StdioServerParameters
 from mcp.shared.message import SessionMessage
 
-from open_talk_mcp import server, tools
+from parley_mcp import server, tools
 
 pytestmark = pytest.mark.anyio
 
@@ -52,7 +52,7 @@ async def connected(era="legacy"):  # raw JSON-RPC peer <-> server.serve() over 
 
 @pytest.mark.parametrize(("mode", "version"), [("legacy", "2025-11-25"), ("auto", "2026-07-28")])
 async def test_stdio_lists_and_calls_ping_on_both_eras(mode, version):
-    params = StdioServerParameters(command=sys.executable, args=["-m", "open_talk_mcp"])
+    params = StdioServerParameters(command=sys.executable, args=["-m", "parley_mcp"])
     async with Client(params, mode=mode) as client:
         assert client.protocol_version == version
         assert "ping" in [t.name for t in (await client.list_tools()).tools]
@@ -67,7 +67,7 @@ async def test_dropped_in_tool_module_is_discovered(tmp_path, monkeypatch):
     server.discover()  # registers ping before TOOLS is swapped for a throwaway copy
     monkeypatch.setattr(server, "TOOLS", dict(server.TOOLS))
     (tmp_path / "dropped_in.py").write_text(
-        "from open_talk_mcp.server import tool\n\n\n@tool()\nasync def dropped_in():\n    return {}\n"
+        "from parley_mcp.server import tool\n\n\n@tool()\nasync def dropped_in():\n    return {}\n"
     )
     monkeypatch.setattr(tools, "__path__", [*tools.__path__, str(tmp_path)])
     server.discover()

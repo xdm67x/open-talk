@@ -6,11 +6,11 @@ from test_server import connected
 from test_session import FORMAT, call
 from test_wiring import devices  # noqa: F401 - a fixture: mock audio devices on the `sessions` singleton
 
-from open_talk_mcp import session as session_mod
-from open_talk_mcp.audio import FRAME_SAMPLES
-from open_talk_mcp.processing import FRAME_MS, ProcessingError, SpeechEnd, SpeechStart
-from open_talk_mcp.providers.fake import FakeEngine
-from open_talk_mcp.session import ERRORS, PRE_ROLL_FRAMES, STREAM_CHUNKS, sessions
+from parley_mcp import session as session_mod
+from parley_mcp.audio import FRAME_SAMPLES
+from parley_mcp.processing import FRAME_MS, ProcessingError, SpeechEnd, SpeechStart
+from parley_mcp.providers.fake import FakeEngine
+from parley_mcp.session import ERRORS, PRE_ROLL_FRAMES, STREAM_CHUNKS, sessions
 
 # The pump thread is parked and the tests drive Voice._tick / _process themselves (as test_playback.py does), with
 # the VAD and the AEC stubbed: nothing here depends on thread timing, except where a test says it does not park it.
@@ -161,7 +161,7 @@ async def test_a_dsp_failure_on_every_frame_gives_one_generic_processing_error(m
 
 async def test_a_missing_speaker_model_gives_one_generic_speaker_error_and_transcripts_still_flow(monkeypatch, tmp_path):
     missing = tmp_path / "no-such-speaker-model.onnx"
-    monkeypatch.setenv("OPEN_TALK_SPEAKER_MODEL", str(missing))
+    monkeypatch.setenv("PARLEY_SPEAKER_MODEL", str(missing))
     async with connected() as (request, _, _):
         sid, voice = await parked(request, monkeypatch, diarization=True)
         for _ in range(2):  # two utterances: the tracker fails on both, the second failure is inside the cooldown

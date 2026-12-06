@@ -2,8 +2,8 @@
 
 from types import SimpleNamespace
 
-from open_talk_mcp.audio import FRAME_BYTES, RATE, SAMPLE_WIDTH
-from open_talk_mcp.engine import AudioOut, AudioStream, SpeechEngine, Transcript
+from parley_mcp.audio import FRAME_BYTES, RATE, SAMPLE_WIDTH
+from parley_mcp.engine import AudioOut, AudioStream, SpeechEngine, Transcript
 
 TRANSCRIPT = "fake transcript"
 

@@ -14,7 +14,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 
-log = logging.getLogger("open_talk_mcp")
+log = logging.getLogger("parley_mcp")
 TOOLS: dict = {}  # name -> (types.Tool, async fn)
 NOTIFICATIONS: dict = {}  # method -> async fn(params)
 _session = None  # ServerSession of the latest inbound message: the one active client (v1: single client)
@@ -46,7 +46,7 @@ def notification(method: str):
     return register
 
 
-def discover(package: str = "open_talk_mcp") -> None:
+def discover(package: str = "parley_mcp") -> None:
     """Import every module of the package so decorated handlers register themselves."""
     for info in pkgutil.walk_packages(importlib.import_module(package).__path__, f"{package}."):
         importlib.import_module(info.name)
@@ -100,7 +100,7 @@ async def serve(read, write) -> None:
     async def handle(fn, ctx, params):  # MCP types drop unknown fields: hand over the raw params, not `params`
         await fn(dict(ctx.params or {}))
 
-    server = Server("open-talk", on_list_tools=list_tools, on_call_tool=_call_tool)
+    server = Server("parley", on_list_tools=list_tools, on_call_tool=_call_tool)
     for method, fn in NOTIFICATIONS.items():
         server.add_notification_handler(method, types.NotificationParams, partial(handle, fn))
     server.middleware.append(_track)

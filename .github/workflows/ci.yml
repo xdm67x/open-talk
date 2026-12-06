@@ -15,7 +15,7 @@ jobs:
       - run: uv run ruff check .
       - uses: actions/cache@v6
         with:
-          path: ~/.cache/open-talk
+          path: ~/.cache/parley
           key: models-${{ hashFiles('scripts/download_models.py') }}
       - run: uv run scripts/download_models.py
       - run: uv run pytest

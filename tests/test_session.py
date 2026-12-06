@@ -6,9 +6,9 @@ import anyio
 import pytest
 from test_server import ERAS, connected
 
-from open_talk_mcp import audio, server
-from open_talk_mcp import protocol as p
-from open_talk_mcp.session import (
+from parley_mcp import audio, server
+from parley_mcp import protocol as p
+from parley_mcp.session import (
     END_TO_END,
     MAX_EVENTS,
     STAGES,
@@ -145,9 +145,9 @@ async def test_session_list_and_switch(era):
 async def test_unknown_devices_are_rejected_and_the_config_supplies_defaults(tmp_path, monkeypatch):
     conf = tmp_path / "conf.json"
     conf.write_text(json.dumps({"device_out": "Nope", "stt_model": "file-model", "voice_id": "file-voice"}))
-    config = load_config({"OPEN_TALK_CONFIG": str(conf), "OPEN_TALK_STT_MODEL": "env-model"})
+    config = load_config({"PARLEY_CONFIG": str(conf), "PARLEY_STT_MODEL": "env-model"})
     assert (config["stt_model"], config["device_out"], config["voice_id"]) == ("env-model", "Nope", "file-voice")
-    assert load_config({"OPEN_TALK_CONFIG": str(tmp_path / "missing.json")}) == load_config({})  # ignored, not fatal
+    assert load_config({"PARLEY_CONFIG": str(tmp_path / "missing.json")}) == load_config({})  # ignored, not fatal
     monkeypatch.setattr(sessions, "config", config)
     async with connected() as (request, _, _):
         for args in ({}, {"device_out": 2, "device_in": "Nope"}, {"device_in": 2}, {"device_out": 1}):
