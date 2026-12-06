@@ -44,7 +44,7 @@ MAX_BACKLOG = audio.RATE * audio.SAMPLE_WIDTH  # 1 s of audio: agent stream chun
 ERROR_COOLDOWN_S = 5.0  # a failing frame loop would report 50 times a second: once per code per window
 # code -> the only text a client sees; the detail (model paths, device names) goes to the server log
 ERRORS = {c: f"{c.replace('_', ' ')}, see the server log" for c in ("audio_error", "engine_error", "processing_error", "aec_error", "speaker_error")}
-CONFIG_KEYS = ("stt_model", "tts_model", "voice_id", "device_in", "device_out")
+CONFIG_KEYS = ("engine", "stt_model", "tts_model", "voice_id", "device_in", "device_out")
 
 
 def load_config(env=None) -> dict:
@@ -97,9 +97,9 @@ class Session:
 class SessionManager:
     """At most one active session. Everything runs on the event loop thread except `record`."""
 
-    def __init__(self, config: dict | None = None, audio_factory=audio.sounddevice_factory, engine_factory=FakeEngine):
+    def __init__(self, config: dict | None = None, audio_factory=audio.sounddevice_factory, engine_factory=None):
         self.config = load_config() if config is None else config
-        # the injection points: tests pass audio.MockFactory(), ticket #9 passes the real provider's factory
+        # the injection points: tests pass audio.MockFactory() and a factory of their own, which wins over the `engine` config
         self.audio_factory, self.engine_factory = audio_factory, engine_factory
         self.session = None
         self._tasks = set()  # in-flight notify() tasks, referenced until done
@@ -108,6 +108,20 @@ class SessionManager:
         if not self.session or self.session.id != session_id:
             raise ContractError("unknown_session", "unknown session_id")
         return self.session
+
+    def make_engine(self):
+        """A fresh engine: the injected factory, else the `engine` config: fake (default) or pipeline_local, imported
+        here so that the server and the fake path never load sherpa-onnx."""
+        if self.engine_factory:
+            return self.engine_factory()
+        name = self.config.get("engine") or "fake"
+        if name == "fake":
+            return FakeEngine()
+        if name == "pipeline_local":
+            from open_talk_mcp.providers.pipeline_local import PipelineLocalEngine
+
+            return PipelineLocalEngine(self.config.get("stt_model"), self.config.get("tts_model"), self.config.get("voice_id"))
+        raise ValueError(f"unknown engine {name!r}: OPEN_TALK_ENGINE (or `engine` in the config file) must be fake or pipeline_local")
 
     def _device(self, value, way: str):
         if value is None:
@@ -280,8 +294,11 @@ class Voice:
         try:
             self.audio.start(self.session.device_in, self.session.device_out)
             code = "engine_error"
-            self.engine = self.manager.engine_factory()
+            self.engine = self.manager.make_engine()
             self.engine.start(self.session, self._on_event)
+        except ContractError:  # a refusal the engine words for the client itself (unsupported language, unknown voice)
+            self.stop()
+            raise
         except Exception:
             log.exception("voice session start failed: %s", code)
             self.stop()
@@ -318,6 +335,8 @@ class Voice:
         self.playback.expect_audio()  # before the call: a synchronous engine emits its audio inside it
         try:
             return call()
+        except ContractError:
+            raise
         except Exception:
             log.exception("engine call failed")
             raise ContractError("engine_error", ERRORS["engine_error"]) from None
