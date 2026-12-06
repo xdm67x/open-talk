@@ -1,10 +1,14 @@
 import math
+import os
 import random
 import struct
+
+import pytest
 
 from open_talk_mcp.aec import EchoCanceller
 from open_talk_mcp.audio import FRAME_SAMPLES, RATE
 from open_talk_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
+from open_talk_mcp.speaker import SpeakerError, SpeakerTracker
 
 VOWELS = [(730, 1090, 2440), (270, 2290, 3010), (530, 1840, 2480), (300, 870, 2240)]  # formants in Hz
 DELAY_MS = 40  # simulated device round trip, and what the canceller is told
@@ -98,3 +102,44 @@ def test_independent_speech_survives_the_echo_cancellation():
     # The first event is the user's speech, not the echo that plays for 1.5 s before it.
     [start] = vad_events(out)
     assert isinstance(start, SpeechStart) and near_start <= start.frame < near_start + 12
+
+
+SEG = 100  # frames: a 2 s segment, well above the tracker's minimum length
+VOICE_A, VOICE_B = {"f0": 110}, {"f0": 210, "scale": 1.18}  # pitch and formants both clearly apart
+
+
+@pytest.fixture
+def tracker():
+    """A tracker on the real model: missing, that fails in CI (it must have been downloaded) and skips locally."""
+    tracker = SpeakerTracker()
+    try:
+        tracker.load()
+    except SpeakerError as exc:
+        reason = f"{exc}. Run `uv run scripts/download_models.py` to download the pinned model"
+        if os.environ.get("CI"):
+            pytest.fail(reason, pytrace=False)
+        pytest.skip(reason)
+    return tracker
+
+
+def test_two_different_voices_change_the_speaker(tracker):
+    first = tracker.on_segment(pcm(speech(SEG, **VOICE_A, seed=1)))
+    second = tracker.on_segment(pcm(speech(SEG, **VOICE_B, seed=7, start=2)))
+    assert (first, second) == ("speaker_0", "speaker_1")  # measured cosine 0.45, threshold 0.65
+
+
+def test_the_same_voice_repeated_keeps_the_speaker(tracker):
+    # Another noise seed, vowel order and slight pitch change each time (measured cosine 0.96). The 0.98 s
+    # segment of the other voice is just under the minimum length: it must neither flip nor become the reference.
+    segments = [speech(SEG, f0=110, seed=1), speech(SEG, f0=113, seed=2, start=1), speech(49, **VOICE_B, seed=3),
+                speech(SEG, f0=107, seed=4, start=2)]
+    assert [tracker.on_segment(pcm(s)) for s in segments] == ["speaker_0"] * 4
+
+
+@pytest.mark.parametrize("content", [None, b"not an onnx model"], ids=["missing", "garbage"])
+def test_a_missing_or_corrupt_model_raises_a_catchable_error(tmp_path, content):
+    path = tmp_path / "speaker.onnx"
+    if content:
+        path.write_bytes(content)
+    with pytest.raises(SpeakerError):  # in-process on purpose: a native abort would kill the whole pytest run
+        SpeakerTracker(path).on_segment(pcm(speech(SEG)))
