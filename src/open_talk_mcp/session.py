@@ -61,12 +61,12 @@ def load_config(env=None) -> dict:
 
 class Session:
     def __init__(self, args, device_in, device_out):
-        self.id, self.state = secrets.token_hex(8), "active"
+        self.id, self.state = secrets.token_hex(8), "active"  # active | stopped
         self.args, self.device_in, self.device_out = args, device_in, device_out  # devices resolved to ids, None = default
         self.latency = {stage: deque(maxlen=LATENCY_WINDOW) for stage in STAGES}
         self.events, self.seq, self.dropped_events = [], 0, 0
         self.streams = {}  # handle -> SimpleNamespace(chunks, closed, dropped, sink, stale): sink is the engine's AudioStream
-        self.voice = None  # the Voice pipeline, set by SessionManager.start
+        self.voice = None  # the Voice pipeline, set by SessionManager.start/resume
         self._wake = anyio.Event()
 
     def push(self, type: str, payload: dict) -> None:
@@ -95,19 +95,26 @@ class Session:
 
 
 class SessionManager:
-    """At most one active session. Everything runs on the event loop thread except `record`."""
+    """Multi-session: every session lives in `sessions`; at most one is active (owns the audio devices and the
+    engine). `start` stops the active one first; `switch` stops the active and resumes another. Everything runs
+    on the event loop thread except `record`."""
 
     def __init__(self, config: dict | None = None, audio_factory=audio.sounddevice_factory, engine_factory=None):
         self.config = load_config() if config is None else config
         # the injection points: tests pass audio.MockFactory() and a factory of their own, which wins over the `engine` config
         self.audio_factory, self.engine_factory = audio_factory, engine_factory
-        self.session = None
+        self.sessions: dict[str, Session] = {}  # id -> Session, kept after stop for history/list
+        self.active_id: str | None = None
         self._tasks = set()  # in-flight notify() tasks, referenced until done
 
+    @property
+    def active(self) -> Session | None:
+        return self.sessions.get(self.active_id) if self.active_id else None
+
     def get(self, session_id: str) -> Session:
-        if not self.session or self.session.id != session_id:
-            raise ContractError("unknown_session", "unknown session_id")
-        return self.session
+        if session := self.sessions.get(session_id):
+            return session
+        raise ContractError("unknown_session", "unknown session_id")
 
     def make_engine(self):
         """A fresh engine: the injected factory, else the `engine` config: fake (default) or pipeline_local, imported
@@ -131,33 +138,79 @@ class SessionManager:
                 return d["id"]
         raise ContractError("unknown_device", f"no {way} device matches the requested one")
 
+    def _open_voice(self, session: Session) -> None:
+        """Create and start the Voice pipeline of `session`; on failure release whatever was opened and re-raise."""
+        try:
+            session.voice = Voice(self, session, asyncio.get_running_loop())
+            session.voice.start()
+        except Exception:
+            session.voice = None
+            raise
+
     def start(self, args) -> Session:
-        if self.session:
-            raise ContractError("session_active", "a session is already active: stop it first")
+        if active := self.active:
+            self._stop(active)  # one active session owns the devices: starting a new one stops the current one
         device_in = self._device(self.config["device_in"] if args.device_in is None else args.device_in, "input")
         device_out = self._device(self.config["device_out"] if args.device_out is None else args.device_out, "output")
-        self.session = Session(args, device_in, device_out)
+        session = Session(args, device_in, device_out)
+        self.sessions[session.id] = session
         try:
-            self.session.voice = Voice(self, self.session, asyncio.get_running_loop())
-            self.session.voice.start()
+            self._open_voice(session)
         except Exception:
-            self.session = None  # Voice.start already released whatever it opened
+            del self.sessions[session.id]
             raise
-        return self.session
+        self.active_id = session.id
+        return session
+
+    def switch(self, session_id: str) -> Session:
+        """Stop the active session and resume `session_id` (its devices and engine are reopened)."""
+        target = self.get(session_id)
+        if session_id == self.active_id:
+            raise ContractError("session_active", "that session is already active")
+        if target.state != "stopped":
+            raise ContractError("session_not_stopped", "only a stopped session can be resumed")
+        if active := self.active:
+            self._stop(active)
+        target.state = "active"
+        try:
+            self._open_voice(target)
+        except Exception:
+            target.state = "stopped"
+            raise
+        self.active_id = target.id
+        return target
+
+    def _stop(self, session: Session) -> None:
+        """Stop one session in place (keeps it in `sessions`); clears active_id when it was the active one."""
+        session.state = "stopped"
+        if session.voice:
+            session.voice.stop()
+            session.voice = None
+        session.streams.clear()
+        session.wake()
+        if self.active_id == session.id:
+            self.active_id = None
 
     def stop(self, session_id: str) -> dict:
         session = self.get(session_id)
-        self.session, session.state = None, "stopped"
-        session.voice.stop()
-        session.streams.clear()
-        session.wake()  # release a pending voice_next_event
+        self._stop(session)
         return {"session_id": session.id, "state": session.state}
+
+    def list_sessions(self) -> dict:
+        return {
+            "active_id": self.active_id,
+            "sessions": [
+                {"session_id": s.id, "state": s.state, "active": s.id == self.active_id, "language": s.args.language, "queued_events": len(s.events)}
+                for s in self.sessions.values()
+            ],
+        }
 
     def status(self, session_id: str) -> dict:
         s = self.get(session_id)
         return {
             "session_id": s.id,
             "state": s.state,
+            "active": s.id == self.active_id,
             "latency_ms": {stage: list(samples) for stage, samples in s.latency.items()},  # recent turns, oldest first
             "queued_events": len(s.events),
             "dropped_events": s.dropped_events,
@@ -166,7 +219,7 @@ class SessionManager:
 
     def record(self, stage: str, ms: float) -> None:
         """Add one per-turn latency sample to the active session (no-op without one). Safe from any thread."""
-        if session := self.session:
+        if session := self.active:
             session.latency[stage].append(round(ms, 1))  # KeyError on a name outside STAGES
 
     def emit(self, type: str, payload: dict) -> None:
@@ -179,12 +232,12 @@ class SessionManager:
         Notifications may reach the client out of order: `seq` is the order.
         """
         data = parse(protocol.EVENTS[type], payload).model_dump(exclude_none=True)
-        active = self.session.id if self.session else None
+        active = self.active_id
         if data.get("session_id", active) != active:
             log.debug("event %s for a stopped session discarded", type)
             return
-        if self.session:
-            self.session.push(type, data)
+        if session := self.active:
+            session.push(type, data)
         task = asyncio.get_running_loop().create_task(server.notify(f"voice/{type}", data))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -200,7 +253,7 @@ class SessionManager:
             if not isinstance(exc, ContractError):
                 log.exception("unexpected error")
                 err = ContractError("internal_error", "internal error, see the server log")
-            self.emit("error", {"code": err.code, "message": str(err), "session_id": self.session and self.session.id})
+            self.emit("error", {"code": err.code, "message": str(err), "session_id": self.active_id})
             if reraise:
                 raise err
 
@@ -216,7 +269,8 @@ class SessionManager:
         return handle
 
     def _stream(self, handle: str):
-        stream = self.session and self.session.streams.get(handle)
+        session = self.active
+        stream = session and session.streams.get(handle)
         if not stream or stream.closed:
             raise ContractError("unknown_handle", "unknown or closed stream handle")
         return stream

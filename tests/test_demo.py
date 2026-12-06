@@ -50,7 +50,7 @@ async def test_demo_client_completes_one_scripted_turn_in_process(devices):  # n
 
         async def speaker():  # the "user": synthetic speech into the mock mic once the session is up
             with anyio.fail_after(10):
-                while not (sessions.session and sessions.session.voice and devices.streams):
+                while not (sessions.active and sessions.active.voice and devices.streams):
                     await anyio.sleep(0.01)
             data = pcm(speech(20) + silence(25))
             for i in range(0, len(data), FRAME_BYTES):

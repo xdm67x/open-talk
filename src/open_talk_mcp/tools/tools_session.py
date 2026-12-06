@@ -23,13 +23,28 @@ def contract_tool(model):
 
 @contract_tool(p.SessionStart)
 async def voice_session_start(args):
-    """Start the one voice session: opens the devices and the speech engine. Devices: id or exact name, null = default."""
+    """Start a voice session and make it active: opens the devices and the speech engine. If another session is
+    active it is stopped first (one active session owns the audio devices). Devices: id or exact name, null = default."""
     return {"session_id": sessions.start(args).id}
+
+
+@tool()
+async def voice_session_list():
+    """List every session (active one first) with its state, language and queued event count."""
+    with sessions.reporting():
+        return sessions.list_sessions()
+
+
+@contract_tool(p.SessionRef)
+async def voice_session_switch(args):
+    """Switch the active session: stops the current active one and resumes this (stopped) session, reopening its
+    devices and engine. The stopped session stays listed and can be switched back to."""
+    return {"session_id": sessions.switch(args.session_id).id, "state": "active"}
 
 
 @contract_tool(p.SessionRef)
 async def voice_session_stop(args):
-    """Stop the session and release its buffers."""
+    """Stop the session and release its devices and engine. The session stays listed (state=stopped) and can be resumed with voice_session_switch."""
     return sessions.stop(args.session_id)
 
 

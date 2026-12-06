@@ -129,7 +129,7 @@ async def test_a_session_started_with_the_real_engine_by_env_speaks_and_hears_fr
     async with connected() as (request, _, _):
         sid = (await call(request, "voice_session_start", aec=False, language="fr"))[1]["session_id"]
         assert not (await call(request, "voice_speak_text", session_id=sid, text="Bonjour, comment puis-je vous aider ?"))[0]
-        voice = sessions.session.voice
+        voice = sessions.active.voice
         playback = voice.audio.playback_queue
         # Wait for the whole reply, not its first frames: play() fills the queue frame by frame and only the backlog
         # drains it, so "queue non-empty and backlog empty" means everything was accepted. Generous budget: the CI
@@ -162,7 +162,7 @@ async def test_refusals_and_missing_models_are_voice_errors_without_paths_and_th
             config["engine"] = engine
             err, text = await call(request, "voice_session_start", aec=False, language=language)
             assert err and message in text and str(tmp_path) not in text
-            assert sessions.session is None and devices.streams[-1].closed  # nothing left open
+            assert sessions.active is None and devices.streams[-1].closed  # nothing left open
         await received(request, inbox, 3)
         assert [(n.params["code"], n.params["message"]) for n in inbox if n.method == "voice/error"] == [(c, m) for _, _, c, m in cases]
         config["engine"] = None  # the default: the fake engine
@@ -185,6 +185,6 @@ async def test_a_reply_with_nothing_to_say_is_a_tool_error_and_the_session_does_
         sid = (await call(request, "voice_session_start", aec=False))[1]["session_id"]
         err, text = await call(request, "voice_speak_text", session_id=sid, text="...")
         assert err and "nothing to say" in text
-        assert not sessions.session.voice.playback.is_playing  # no audio is coming: the user's next speech is not a barge-in
+        assert not sessions.active.voice.playback.is_playing  # no audio is coming: the user's next speech is not a barge-in
         [event] = await events_until(request, sid, "error")
         assert event["payload"]["code"] == "empty_text"

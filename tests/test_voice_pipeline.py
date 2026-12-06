@@ -68,7 +68,7 @@ async def parked(request, monkeypatch, core=Core, engine=FakeEngine, **args):
     monkeypatch.setattr(sessions, "engine_factory", engine)
     monkeypatch.setattr(session_mod, "ProcessingCore", core)
     sid = (await call(request, "voice_session_start", **{"aec": False, **args}))[1]["session_id"]
-    voice = sessions.session.voice
+    voice = sessions.active.voice
     voice._stop.set()
     voice._thread.join()
     return sid, voice
@@ -94,7 +94,7 @@ async def test_an_agent_stream_keeps_its_order_across_the_backlog_and_the_aec_re
             await notify("voice/stream_audio_chunk", {"handle": handle, "pcm_base64": base64.b64encode(b"".join(frames[i : i + 5])).decode()})
         await call(request, "voice_session_status", session_id=sid)  # round trip: every chunk is buffered
         voice._tick()
-        assert voice.playback.backlog and sessions.session.streams[handle].chunks  # the rest waits in the backlog and in the buffer
+        assert voice.playback.backlog and sessions.active.streams[handle].chunks  # the rest waits in the backlog and in the buffer
         consumed, reference = [], voice.aec.reference
         for _ in frames:
             consumed.append(speaker.pull())
@@ -110,7 +110,7 @@ async def test_a_device_that_refuses_16_khz_leaves_no_session_and_no_open_stream
     async with connected() as (request, _, _):
         err, text = await call(request, "voice_session_start")
         assert err and text == f"voice_session_start failed: {ERRORS['audio_error']}"  # no device, no driver message
-        assert sessions.session is None and len(factory.streams) == opened and all(s.closed for s in factory.streams)
+        assert sessions.active is None and len(factory.streams) == opened and all(s.closed for s in factory.streams)
 
 
 async def test_an_engine_that_fails_in_start_leaves_no_session_and_no_open_stream(monkeypatch):
@@ -129,22 +129,24 @@ async def test_an_engine_that_fails_in_start_leaves_no_session_and_no_open_strea
         err, text = await call(request, "voice_session_start")
         assert err and text == f"voice_session_start failed: {ERRORS['engine_error']}"
         streams = sessions.audio_factory.streams
-        assert sessions.session is None and engine.closed and len(streams) == 2 and all(s.closed for s in streams)
+        assert sessions.active is None and engine.closed and len(streams) == 2 and all(s.closed for s in streams)
 
 
 async def test_a_new_audio_error_is_reported_once_then_ends_the_session_and_the_pump():
     async with connected() as (request, _, _):  # the pump runs: waiting for events is what makes this deterministic
         sid = (await call(request, "voice_session_start", aec=False))[1]["session_id"]
-        session, voice = sessions.session, sessions.session.voice
+        session, voice = sessions.active, sessions.active.voice
         voice.audio.last_error = RuntimeError(f"cannot read {SECRET}")  # what a failing audio callback stores
         with anyio.fail_after(5):
             got = await session.wait_events(5)  # the pump's next tick (20 ms) sees the error
-            while sessions.session:  # and ends the session right after reporting it
+            while sessions.active:  # and ends the session right after reporting it
                 await anyio.sleep(0.01)
         voice._thread.join(5)
         assert [(e["type"], e["payload"]["code"], e["payload"]["message"]) for e in got] == [("error", "audio_error", ERRORS["audio_error"])]
         assert SECRET not in str(got) and not session.events and voice.closed and not voice._thread.is_alive()
-        assert (await call(request, "voice_next_event", session_id=sid, timeout_ms=0))[0]  # unknown_session
+        # the session is stopped (not deleted): it stays listed and can be switched back to
+        _, status = await call(request, "voice_session_status", session_id=sid)
+        assert status["state"] == "stopped"
 
 
 async def test_a_dsp_failure_on_every_frame_gives_one_generic_processing_error(monkeypatch):

@@ -25,8 +25,8 @@ def devices(monkeypatch):
     monkeypatch.setattr(sessions, "config", load_config({}))
     monkeypatch.setattr(audio, "AudioEngine", functools.partial(audio.AudioEngine, capture_frames=500))
     yield factory
-    if sessions.session:
-        sessions.stop(sessions.session.id)
+    if sessions.active:
+        sessions.stop(sessions.active.id)
 
 
 class LoudFrameCore:
@@ -83,7 +83,7 @@ async def test_scripted_turn_reaches_the_client_the_playback_queue_and_every_lat
         assert [(n.method, n.params) for n in inbox] == [("voice/transcript", event["payload"])]
 
         assert not (await call(request, "voice_speak_text", session_id=sid, text="hello"))[0]
-        assert sessions.session.voice.audio.playback_queue.qsize() == 5  # FakeEngine: one 20 ms frame per character
+        assert sessions.active.voice.audio.playback_queue.qsize() == 5  # FakeEngine: one 20 ms frame per character
         latency = (await call(request, "voice_session_status", session_id=sid))[1]["latency_ms"]
         assert all(latency[stage] for stage in STAGES)
         stt, client, first_audio, end_to_end = (latency[s][0] for s in ("stt", "client", "first_audio", "end_to_end"))

@@ -55,7 +55,8 @@ Server configuration is environment-only (never session arguments): `OPEN_TALK_E
 
 Tools: `voice_devices_list`, `voice_session_start` (`device_in`/`device_out` = id or exact name,
 null = default; `language` en/fr/es/de; `vad.aggressiveness`, `diarization`, `aec`,
-`noise_suppression`), `voice_session_stop`, `voice_session_status`, `voice_speak_text`,
+`noise_suppression`), `voice_session_stop`, `voice_session_list`, `voice_session_switch`,
+`voice_session_status`, `voice_speak_text`,
 `voice_stream_audio_open` (agent's own PCM: then send `voice/stream_audio_chunk` notifications
 `{handle, pcm_base64}` and `voice/stream_audio_close`), `voice_next_event` (`timeout_ms` <= 30000,
 returns `{seq, type, payload}[]`, consuming them).
@@ -63,8 +64,17 @@ returns `{seq, type, payload}[]`, consuming them).
 Events (server -> client): `voice/transcript`, `voice/interrupt_detected`, `voice/speaker_changed`,
 `voice/error`, as `voice/*` notifications (best effort) and reliably via `voice_next_event`.
 `voice_session_status` returns `latency_ms`: recent per-turn samples (ms) of the stages
-`capture`, `vad`, `stt`, `client`, `first_audio`, `end_to_end`. One session at a time; barge-in
+`capture`, `vad`, `stt`, `client`, `first_audio`, `end_to_end`. Barge-in
 cuts playback within one 20 ms frame and emits `voice/interrupt_detected` once.
+
+### Multi-session
+
+Several sessions can exist; at most one is **active** (owns the audio devices and the engine).
+`voice_session_start` creates a session and makes it active, stopping the previously active one.
+`voice_session_stop` stops a session but keeps it listed (state `stopped`).
+`voice_session_list` returns `active_id` and every session with its state.
+`voice_session_switch {session_id}` stops the active session and resumes a stopped one
+(reopening its devices and engine).
 
 ## Demo agent
 

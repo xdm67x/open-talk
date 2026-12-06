@@ -75,7 +75,7 @@ async def parked(request, monkeypatch, aec=False, vad=False):
     if not vad:
         monkeypatch.setattr(session_mod, "ProcessingCore", LoudFrameCore)
     sid = (await call(request, "voice_session_start", aec=aec))[1]["session_id"]
-    voice = sessions.session.voice
+    voice = sessions.active.voice
     voice._stop.set()
     voice._thread.join()
     return sid, voice, sessions.audio_factory.streams[1]

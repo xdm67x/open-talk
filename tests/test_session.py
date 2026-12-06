@@ -40,13 +40,14 @@ GOOD = {  # one valid payload per schema of the contract
 
 @pytest.fixture(autouse=True)
 def idle_manager(monkeypatch):
-    monkeypatch.setattr(sessions, "session", None)
+    monkeypatch.setattr(sessions, "sessions", {})
+    monkeypatch.setattr(sessions, "active_id", None)
     monkeypatch.setattr(sessions, "config", load_config({}))
     monkeypatch.setattr(sessions, "audio_factory", audio.MockFactory())  # a started session must never open a real device
     monkeypatch.setattr(audio, "device_list", lambda: DEVICES)
     yield
-    if sessions.session:
-        sessions.stop(sessions.session.id)  # end its pump thread
+    if sessions.active:
+        sessions.stop(sessions.active.id)  # end its pump thread
 
 
 async def call(request, name, **args):
@@ -104,14 +105,41 @@ async def test_session_lifecycle_start_status_stop(era):
         err, started = await call(request, "voice_session_start", device_in="Test Mic", device_out=2)
         sid = started["session_id"]
         assert not err
-        assert "already active" in (await call(request, "voice_session_start"))[1]  # one active session only
-        assert not (await call(request, "voice_speak_text", session_id=sid, text="hello"))[0]  # contract-shaped stub
+        # starting a second session stops the first one (one active session owns the devices)
+        err2, started2 = await call(request, "voice_session_start")
+        sid2 = started2["session_id"]
+        assert not err2 and sid2 != sid
+        assert (await call(request, "voice_session_status", session_id=sid))[1]["state"] == "stopped"
+        assert (await call(request, "voice_session_status", session_id=sid2))[1]["state"] == "active"
+        assert not (await call(request, "voice_speak_text", session_id=sid2, text="hello"))[0]  # contract-shaped stub
         sessions.record(END_TO_END, 412.34)
-        _, status = await call(request, "voice_session_status", session_id=sid)
+        _, status = await call(request, "voice_session_status", session_id=sid2)
         assert status["state"] == "active" and status["latency_ms"].keys() == set(STAGES)
         assert status["latency_ms"][END_TO_END] == [412.3]  # recent per-turn samples, not an average
-        assert (await call(request, "voice_session_stop", session_id=sid))[1]["state"] == "stopped"
-        assert (await call(request, "voice_session_status", session_id=sid))[0]  # cleaned up
+        assert (await call(request, "voice_session_stop", session_id=sid2))[1]["state"] == "stopped"
+        assert (await call(request, "voice_session_status", session_id=sid2))[1]["state"] == "stopped"  # kept after stop
+
+
+@pytest.mark.parametrize("era", ERAS)
+async def test_session_list_and_switch(era):
+    async with connected(era) as (request, _, _):
+        sid_a = (await call(request, "voice_session_start"))[1]["session_id"]
+        sid_b = (await call(request, "voice_session_start"))[1]["session_id"]  # stops A, activates B
+        _, listing = await call(request, "voice_session_list")
+        assert listing["active_id"] == sid_b
+        states = {s["session_id"]: s["state"] for s in listing["sessions"]}
+        assert states == {sid_a: "stopped", sid_b: "active"}
+        # switch back to A: B is stopped, A resumes
+        _, switched = await call(request, "voice_session_switch", session_id=sid_a)
+        assert switched == {"session_id": sid_a, "state": "active"}
+        _, listing = await call(request, "voice_session_list")
+        assert listing["active_id"] == sid_a
+        assert {s["session_id"]: s["state"] for s in listing["sessions"]} == {sid_a: "active", sid_b: "stopped"}
+        # switching to the active session or to a non-stopped one is refused
+        err, _ = await call(request, "voice_session_switch", session_id=sid_a)
+        assert err and "already active" in str(_)
+        err, _ = await call(request, "voice_session_switch", session_id="nope")
+        assert err and "unknown session" in str(_)
 
 
 async def test_unknown_devices_are_rejected_and_the_config_supplies_defaults(tmp_path, monkeypatch):
@@ -124,7 +152,7 @@ async def test_unknown_devices_are_rejected_and_the_config_supplies_defaults(tmp
     async with connected() as (request, _, _):
         for args in ({}, {"device_out": 2, "device_in": "Nope"}, {"device_in": 2}, {"device_out": 1}):
             err, text = await call(request, "voice_session_start", **args)
-            assert err and "device matches" in text and sessions.session is None
+            assert err and "device matches" in text and sessions.active is None
 
 
 @pytest.mark.parametrize("era", ERAS)
@@ -218,7 +246,7 @@ async def test_stream_chunks_are_buffered_in_order_and_bad_ones_emit_voice_error
         await notify("voice/stream_audio_chunk", {"handle": handle, "pcm_base64": "!!!"})
         await notify("voice/stream_audio_close", {"handle": handle})
         _, status = await call(request, "voice_session_status", session_id=sid)  # round trip: the handlers have run
-        chunks = sessions.session.streams[handle].chunks
+        chunks = sessions.active.streams[handle].chunks
         assert [int.from_bytes(c, "little") for c in chunks] == list(range(STREAM_CHUNKS))  # arrival order kept
         assert status["streams"][handle] == {"queued_chunks": STREAM_CHUNKS, "dropped_chunks": 6, "closed": True}
         assert [e["payload"]["code"] for e in await poll(request, sid)] == ["unknown_handle", "invalid_audio"]
