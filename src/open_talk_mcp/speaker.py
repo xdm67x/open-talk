@@ -19,7 +19,7 @@ MODEL_FILE = "nemo_en_speakerverification_speakernet.onnx"
 # Measured on synthetic voices from 1 s up: the same voice scores 0.79 or more, clearly different voices 0.52 or less
 # (a voice only 10% off in formants scores 0.77, so close voices merge). 0.65 sits between the two.
 SAME_SPEAKER_COSINE = 0.65
-# At 0.5 s the ranges overlap (same voice down to 0.37, others up to 0.74): a short segment proves nothing either way.
+# At 0.5 s the ranges overlap (same voice down to 0.37, other voices up to 0.60): a short segment proves nothing either way.
 MIN_SEGMENT_S = 1.0
 
 
