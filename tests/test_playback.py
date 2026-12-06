@@ -7,13 +7,14 @@ import pytest
 from test_aec_speaker import pcm, silence, speech
 from test_server import connected
 from test_session import FORMAT, call, received
-from test_wiring import LoudFrameCore, devices, events_until  # noqa: F401
+from test_wiring import LoudFrameCore, devices, events_until, spied_core  # noqa: F401
 
 from open_talk_mcp import session as session_mod
 from open_talk_mcp.aec import EchoCanceller
 from open_talk_mcp.audio import FRAME_BYTES, FRAME_SAMPLES
-from open_talk_mcp.engine import AudioOut
+from open_talk_mcp.engine import AudioOut, Transcript
 from open_talk_mcp.playback import PlaybackController
+from open_talk_mcp.processing import FRAME_MS, SpeechEnd
 from open_talk_mcp.providers.fake import FakeEngine
 from open_talk_mcp.session import PRE_ROLL_FRAMES, Voice, sessions
 
@@ -96,6 +97,7 @@ def feed(voice, samples):
 
 
 async def test_speech_over_the_agent_stops_playback_once_and_the_new_speech_reaches_the_engine(monkeypatch):
+    seen = spied_core(monkeypatch)
     async with connected() as (request, notify, inbox):
         sid, voice, speaker = await parked(request, monkeypatch, vad=True)
         engine, playback = voice.engine, voice.playback
@@ -113,7 +115,9 @@ async def test_speech_over_the_agent_stops_playback_once_and_the_new_speech_reac
 
         events = await events_until(request, sid, "transcript")  # the speech reached the engine: its final transcript
         assert [e["type"] for e in events] == ["interrupt_detected", "transcript"]  # once, before the transcript
-        assert events[0]["payload"] == {"session_id": sid, "t_ms": i * 20}
+        assert events[0]["payload"] == {"session_id": sid, "t_ms": i * FRAME_MS}
+        [end] = [e for e in seen if isinstance(e, SpeechEnd)]  # one clock: the transcript is the end of the speech the interrupt began
+        assert events[1]["payload"]["t_ms"] == end.frame * FRAME_MS > events[0]["payload"]["t_ms"]
         assert engine.fed[0] == min(i + 1, PRE_ROLL_FRAMES)  # pre-roll first, no delay
         await received(request, inbox, 2)
         assert {n.method: n.params for n in inbox} == {f"voice/{e['type']}": e["payload"] for e in events}
@@ -193,3 +197,43 @@ async def test_stop_detaches_the_aec_reference_and_resyncs_it_to_the_device_cloc
             voice._tick()
             assert refs[-1] == frame(n)  # frames 4 and 5 (the old reference) never reach the AEC
         assert len(refs) == 3
+
+
+async def test_an_interim_transcript_is_stamped_with_the_capture_clock_when_the_session_handles_it(monkeypatch):
+    async with connected() as (request, _, _):
+        sid, voice, _ = await parked(request, monkeypatch)
+        feed(voice, loud(3) + silence(2))  # SpeechEnd at frame 3: the engine's final is stamped with its capture time
+        voice._on_event(Transcript("par", False, 999_999))  # the engine's own t_ms is dropped: 5 frames have been processed
+        events = await events_until(request, sid, "transcript", 2)
+        assert [(e["payload"]["is_final"], e["payload"]["t_ms"]) for e in events] == [(True, 3 * FRAME_MS), (False, 5 * FRAME_MS)]
+
+
+async def test_a_reply_that_fails_leaves_nothing_to_interrupt_and_a_normal_one_still_does(monkeypatch):
+    def boom(text, voice_id=None):
+        raise RuntimeError("synthesis failed")
+
+    async with connected() as (request, _, _):
+        sid, voice, _ = await parked(request, monkeypatch)
+        speak, voice.engine.speak_text = voice.engine.speak_text, boom
+        assert (await call(request, "voice_speak_text", session_id=sid, text="hello"))[0]  # a tool error, no audio is coming
+        assert not voice.playback.is_playing
+        assert feed(voice, loud(3) + silence(2)) is None  # the user speaks: heard, but nothing to interrupt
+        voice.engine.speak_text = speak
+        assert not (await call(request, "voice_speak_text", session_id=sid, text="hello"))[0]
+        assert feed(voice, loud(3) + silence(2)) is not None  # a reply with audio, then speech over it: one barge-in
+        events = await events_until(request, sid, "transcript", 2)
+        assert [e["type"] for e in events] == ["error", "transcript", "interrupt_detected", "transcript"]
+
+
+async def test_a_reply_that_fails_after_some_audio_does_not_cut_that_audio(monkeypatch):
+    async with connected() as (request, _, _):
+        sid, voice, speaker = await parked(request, monkeypatch)
+
+        def half(text, voice_id=None):
+            voice.engine._emit(AudioOut(frame(1)))
+            raise RuntimeError("late failure")
+
+        voice.engine.speak_text = half
+        assert (await call(request, "voice_speak_text", session_id=sid, text="hello"))[0]
+        assert voice.playback.is_playing and speaker.pull() == frame(1)  # the accepted frame still plays
+        assert not voice.playback.is_playing

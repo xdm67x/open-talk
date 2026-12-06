@@ -284,6 +284,9 @@ class Voice:
         self.playback = PlaybackController(self.audio, self.aec and self.aec.set_reference, self._first_audio)
         self._ring, self._segment, self._speaking = deque(maxlen=PRE_ROLL_FRAMES), bytearray(), False
         self._t_end = self._t_final = self._t_reply = None  # turn stamps: SpeechEnd, final transcript, agent reply
+        # The capture clock behind every t_ms the client sees: the pump counts frames and stores the last end-of-speech time,
+        # the loop thread reads them. A plain int store is atomic, so no lock: a stale read is at worst one frame behind.
+        self._frames = self._end_ms = 0
         self._reported, self._seen_error, self.closed = {}, None, False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="open-talk-pump", daemon=True)
@@ -335,9 +338,10 @@ class Voice:
         self.playback.expect_audio()  # before the call: a synchronous engine emits its audio inside it
         try:
             return call()
-        except ContractError:
-            raise
-        except Exception:
+        except Exception as exc:
+            self.playback.cancel_expect()  # no audio is coming: the user's next speech is not a barge-in
+            if isinstance(exc, ContractError):
+                raise
             log.exception("engine call failed")
             raise ContractError("engine_error", ERRORS["engine_error"]) from None
 
@@ -371,6 +375,7 @@ class Voice:
             self._post(self.manager.stop, self.session.id)  # the devices are suspect: end the session after the voice/error
 
     def _process(self, frame: bytes) -> None:
+        self._frames += 1
         lag = self.audio.capture_queue.qsize() * processing.FRAME_MS  # frames queued behind this one were captured after it
         t0 = time.perf_counter()
         if self.aec:
@@ -379,7 +384,7 @@ class Voice:
         self._ring.append(frame)
         events = self._try("processing_error", self.core.process, frame, default=[])
         t2 = time.perf_counter()
-        ends = any(isinstance(e, SpeechEnd) for e in events)
+        end = next((e for e in events if isinstance(e, SpeechEnd)), None)
         if start := next((e for e in events if isinstance(e, SpeechStart)), None):
             self._try("audio_error", self._barge_in, start)  # whatever it does, the new speech still reaches the engine
             self._speaking, self._segment, chunk = True, bytearray(), b"".join(self._ring)  # the ring ends with this frame
@@ -389,13 +394,14 @@ class Voice:
             return
         if self.tracker and len(self._segment) < MAX_SEGMENT_BYTES:
             self._segment += chunk
-        if ends:
+        if end:
             self._speaking, self._t_end, self._t_final = False, t2, None
+            self._end_ms = end.frame * processing.FRAME_MS  # before the engine hears the end: its transcript reads this
             self.manager.record(CAPTURE, lag + (t1 - t0) * 1000)
             self.manager.record(VAD, (t2 - t1) * 1000)
             if self.tracker:  # before the engine hears the end, so the final transcript carries the right speaker
                 self._track_speaker(bytes(self._segment))
-        self._try("engine_error", self.engine.feed_pcm, chunk, ends)
+        self._try("engine_error", self.engine.feed_pcm, chunk, bool(end))
 
     def _barge_in(self, start: SpeechStart) -> None:
         """The user speaks over the agent: cut its audio first, then tell the engine and the agent. Does nothing unless
@@ -478,9 +484,14 @@ class Voice:
             if self._t_end is not None and self._t_final is None:
                 self.manager.record(STT, (now - self._t_end) * 1000)
             self._t_final = now
+        # The session owns the clock: ms since it started, on the capture clock, like interrupt_detected; the engine's own
+        # t_ms (audio fed, which skips the silence) is dropped. A final is the end of the utterance it transcribes: the last
+        # end-of-speech fed to the engine. Approximate if a second utterance ends before the first transcript arrives (the
+        # engine is serial, a transcript takes ~0.1-0.2 s and the next utterance ends >= ~1 s later): no queue, an empty
+        # utterance yields no transcript and would desynchronise it.
+        t_ms = self._end_ms if event.is_final else self._frames * processing.FRAME_MS
         self.manager.emit(
-            "transcript",
-            {"session_id": self.session.id, "text": event.text, "is_final": event.is_final, "speaker": self.speaker, "t_ms": event.t_ms},
+            "transcript", {"session_id": self.session.id, "text": event.text, "is_final": event.is_final, "speaker": self.speaker, "t_ms": t_ms}
         )
 
 

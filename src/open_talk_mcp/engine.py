@@ -18,7 +18,7 @@ from open_talk_mcp.protocol import AudioFormat
 class Transcript:
     text: str
     is_final: bool
-    t_ms: int  # end of the text on the capture clock: ms of audio fed to feed_pcm() since start()
+    t_ms: int  # informational (e.g. ms of audio fed to feed_pcm() since start()): the session overwrites it with the capture-clock time
 
 
 @dataclass(frozen=True)
