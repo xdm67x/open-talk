@@ -1,35 +1,66 @@
+import itertools
 import sys
 from contextlib import asynccontextmanager
 
 import anyio
 import pytest
-from mcp import types
-from mcp.client.session import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp import Client, types
+from mcp.client.stdio import StdioServerParameters
 from mcp.shared.message import SessionMessage
 
 from open_talk_mcp import server, tools
 
 pytestmark = pytest.mark.anyio
 
+ERAS = ["legacy", "modern"]  # `initialize` handshake (2025-11-25) / stateless per-request _meta (2026-07-28)
+MODERN_META = {types.PROTOCOL_VERSION_META_KEY: "2026-07-28", types.CLIENT_CAPABILITIES_META_KEY: {}}
+INIT = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}
+
 
 @asynccontextmanager
-async def connected():  # in-process client <-> server.serve() over memory streams
-    to_server_w, to_server = anyio.create_memory_object_stream(8)
-    from_server_w, from_server = anyio.create_memory_object_stream(8)
+async def connected(era="legacy"):  # raw JSON-RPC peer <-> server.serve() over memory streams
+    to_server_w, to_server = anyio.create_memory_object_stream(64)
+    from_server_w, from_server = anyio.create_memory_object_stream(64)
+    ids, inbox = itertools.count(1), []  # inbox: notifications the server sent us
+
+    async def notify(method, params=None):
+        await to_server_w.send(SessionMessage(types.JSONRPCNotification(jsonrpc="2.0", method=method, params=params)))
+
+    async def request(method, params=None):  # returns the result of the response
+        params = {**(params or {}), **({"_meta": MODERN_META} if era == "modern" and method != "initialize" else {})}
+        rid = next(ids)
+        await to_server_w.send(SessionMessage(types.JSONRPCRequest(jsonrpc="2.0", id=rid, method=method, params=params or None)))
+        with anyio.fail_after(5):
+            while True:
+                msg = (await from_server.receive()).message
+                if not isinstance(msg, types.JSONRPCNotification):
+                    assert isinstance(msg, types.JSONRPCResponse) and msg.id == rid, msg
+                    return msg.result
+                inbox.append(msg)
+
     async with anyio.create_task_group() as tg:
         tg.start_soon(server.serve, to_server, from_server_w)
-        async with ClientSession(from_server, to_server_w) as client:
-            await client.initialize()
-            yield client, to_server_w
+        # the first request fixes the era of the connection, as a real client's opening probe would
+        if era == "legacy":
+            await request("initialize", INIT)
+            await notify("notifications/initialized")
+        else:
+            await request("server/discover")
+        yield request, notify, inbox
         tg.cancel_scope.cancel()
 
 
-async def test_stdio_handshake_lists_ping():
+@pytest.mark.parametrize(("mode", "version"), [("legacy", "2025-11-25"), ("auto", "2026-07-28")])
+async def test_stdio_lists_and_calls_ping_on_both_eras(mode, version):
     params = StdioServerParameters(command=sys.executable, args=["-m", "open_talk_mcp"])
-    async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
-        await client.initialize()
+    async with Client(params, mode=mode) as client:
+        assert client.protocol_version == version
         assert "ping" in [t.name for t in (await client.list_tools()).tools]
+        ping = await client.call_tool("ping", {})
+        assert ping.structured_content == {"pong": True}
+        assert '"pong": true' in ping.content[0].text
+        unknown = await client.call_tool("nope", {})  # error boundary: a tool result, not a protocol error
+        assert unknown.is_error and unknown.content[0].text.startswith("nope failed:")
 
 
 async def test_dropped_in_tool_module_is_discovered(tmp_path, monkeypatch):
@@ -40,12 +71,13 @@ async def test_dropped_in_tool_module_is_discovered(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(tools, "__path__", [*tools.__path__, str(tmp_path)])
     server.discover()
-    async with connected() as (client, _):
-        names = {t.name for t in (await client.list_tools()).tools}
+    async with connected() as (request, _, _):
+        names = {t["name"] for t in (await request("tools/list"))["tools"]}
     assert {"ping", "dropped_in"} <= names
 
 
-async def test_custom_notification_reaches_handler(monkeypatch):
+@pytest.mark.parametrize("era", ERAS)
+async def test_custom_notification_reaches_handler(era, monkeypatch):
     monkeypatch.setattr(server, "NOTIFICATIONS", {})
     received = []
 
@@ -54,8 +86,38 @@ async def test_custom_notification_reaches_handler(monkeypatch):
         received.append(params)
 
     params = {"handle": "h", "pcm_base64": "AAA="}
-    raw = types.JSONRPCNotification(jsonrpc="2.0", method="voice/test_chunk", params=params)
-    async with connected() as (client, to_server):
-        await to_server.send(SessionMessage(types.JSONRPCMessage(raw)))
-        await client.send_ping()  # messages are forwarded in order: the handler has run by now
+    async with connected(era) as (request, notify, _):
+        await notify("voice/test_chunk", params)
+        await request("tools/list")  # a round trip is the barrier: the handler has run by now
     assert received == [params]
+
+
+@pytest.mark.parametrize("era", ERAS)
+async def test_notification_handlers_start_in_arrival_order_and_do_not_block_each_other(era, monkeypatch):
+    monkeypatch.setattr(server, "NOTIFICATIONS", {})
+    seen, release = [], anyio.Event()
+
+    @server.notification("voice/test_chunk")
+    async def on_chunk(params):
+        seen.append(params["n"])
+        if params["n"] == 0:
+            await release.wait()  # slow first handler: it must not hold back the 19 that follow
+
+    async with connected(era) as (request, notify, _):
+        for n in range(20):
+            await notify("voice/test_chunk", {"n": n})
+        await request("tools/list")
+        assert seen == list(range(20))
+        release.set()
+
+
+@pytest.mark.parametrize("era", ERAS)
+async def test_notify_sends_on_legacy_and_writes_nothing_on_modern(era):
+    assert await server.notify("voice/transcript", {}) is False  # no client connected: False, no raise
+    payload = {"text": "hi", "final": None}
+    async with connected(era) as (request, _, inbox):
+        sent = await server.notify("voice/transcript", payload)
+        await request("tools/list")  # anything notify() wrote comes before this response
+    assert sent is (era == "legacy")
+    assert [(n.method, n.params) for n in inbox] == ([("voice/transcript", payload)] if era == "legacy" else [])
+    assert await server.notify("voice/transcript", payload) is False  # client gone again

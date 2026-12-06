@@ -7,6 +7,7 @@ position), MockFactory (the hardware-free test seam) and AudioError.
 import contextlib
 import logging
 import queue
+import threading
 
 log = logging.getLogger("open_talk_mcp.audio")
 
@@ -72,6 +73,7 @@ class AudioEngine:
         self._factory = factory  # factory(direction, device, callback) -> stream with start()/close()
         self._streams = []
         self._pending = bytearray()  # playback bytes taken from the queue, not yet played
+        self._lock = threading.Lock()  # _pending and the queue pulls: _on_output vs clear_playback, never nested
         self.position = 0  # samples of queued audio handed to the device (silence excluded): AEC reference clock
         self.capture_queue = queue.Queue(capture_frames)
         self.playback_queue = queue.Queue(playback_frames)
@@ -121,11 +123,16 @@ class AudioEngine:
         return accepted
 
     def clear_playback(self) -> None:
-        """Drop all queued audio; the device falls silent within one block."""
-        self._pending.clear()
-        _drain(self.playback_queue)
+        """Drop all queued audio; the device falls silent within one block.
 
-    # PortAudio calls these on a real-time thread: never block, never raise.
+        The block the callback is assembling right now may still complete (the hardware already holds it).
+        """
+        with self._lock:
+            self._pending.clear()
+            _drain(self.playback_queue)
+
+    # PortAudio calls these on a real-time thread: never raise, and block on nothing but _lock, which
+    # clear_playback holds for microseconds (a drain is at most `playback_frames` get_nowait calls).
     def _on_input(self, indata, frames, _time, status):
         try:
             frame = bytes(indata)
@@ -141,15 +148,16 @@ class AudioEngine:
 
     def _on_output(self, outdata, frames, _time, status):
         want = frames * SAMPLE_WIDTH
-        try:
-            while len(self._pending) < want:
-                self._pending += self.playback_queue.get_nowait()
-        except queue.Empty:
-            pass
-        except Exception as exc:  # noqa: BLE001 - a raise would crash the PortAudio thread
-            self.last_error = exc
-        chunk = bytes(self._pending[:want])
-        del self._pending[: len(chunk)]
+        with self._lock:  # one critical section with clear_playback: a taken frame cannot outlive a flush
+            try:
+                while len(self._pending) < want:
+                    self._pending += self.playback_queue.get_nowait()
+            except queue.Empty:
+                pass
+            except Exception as exc:  # noqa: BLE001 - a raise would crash the PortAudio thread
+                self.last_error = exc
+            chunk = bytes(self._pending[:want])
+            del self._pending[: len(chunk)]
         outdata[:] = chunk.ljust(want, b"\0")  # underrun plays silence
         self.position += len(chunk) // SAMPLE_WIDTH
 
