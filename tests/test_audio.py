@@ -1,4 +1,6 @@
+import queue
 import sys
+import threading
 
 import pytest
 from mcp.client.session import ClientSession
@@ -65,3 +67,49 @@ def test_device_refusing_16khz_raises_a_catchable_error_and_releases_devices(ref
     with pytest.raises(AudioError, match=refused):
         engine.start()
     assert all(s.closed for s in factory.streams)
+
+
+def test_clear_playback_leaves_nothing_of_a_frame_the_callback_already_took():
+    taken, settled, resume = threading.Event(), threading.Event(), threading.Event()
+
+    class Gate(queue.Queue):  # parks the callback right after it took a frame, mid-assembly
+        def get_nowait(self):
+            frame = super().get_nowait()
+            if not taken.is_set():
+                taken.set()
+                resume.wait(5)
+            return frame
+
+    class Probe:  # stands in for engine._lock; reports when a second thread finds it held
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def __enter__(self):
+            if not self._lock.acquire(blocking=False):
+                settled.set()
+                self._lock.acquire()
+
+        def __exit__(self, *exc):
+            self._lock.release()
+
+    factory = MockFactory()
+    engine = AudioEngine(factory)
+    engine.start()
+    _, speaker = factory.streams
+    engine.playback_queue, engine._lock = Gate(250), Probe()
+    half = FRAME_SAMPLES // 2  # blocks smaller than a frame leave the rest of the taken frame in _pending
+    engine.play(b"\x01" * FRAME_BYTES)
+    blocks = []
+    callback = threading.Thread(target=lambda: blocks.append(speaker.pull(half)), daemon=True)
+    callback.start()
+    assert taken.wait(5)
+    clear = threading.Thread(target=lambda: (engine.clear_playback(), settled.set()), daemon=True)
+    clear.start()
+    assert settled.wait(5)  # the clear ran to completion (no lock) or is queued behind the callback (lock)
+    resume.set()
+    callback.join(5)
+    clear.join(5)
+    assert not callback.is_alive() and not clear.is_alive()
+    assert blocks == [b"\x01" * (FRAME_BYTES // 2)]  # the block already being assembled may complete
+    assert speaker.pull(half) == bytes(FRAME_BYTES // 2)  # the next one is silence
+    assert engine.position == half
