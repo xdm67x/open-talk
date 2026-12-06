@@ -108,6 +108,8 @@ Without the agent stage, the server's own share is about 0.4 s (best) to 0.8 s (
 
 ## 8. Recommendation and verdict
 
+> Update 2026-12-06: v1 shipped with other parts than the ones named below. See the addendum at the end of this document.
+
 **Verdict: NO.** A self-hosted, agent-in-the-loop voice path on M5 Pro should not be expected under 500 ms end to end. Best case is about 0.5 s with a 1.7B local LLM and a 200 ms endpoint. Typical is about 1.1 s [E]. Self-host itself is not at risk. The verdict is falsifiable: the T10 harness should record per-stage p50 and p95 on the M5 Pro. If the end-to-end p50 is under 500 ms, the verdict flips.
 
 **Why not Moshi or PersonaPlex as v1.** They meet the latency goal (259 ms to first audio on an M4 [M, community]; real time on M5 Pro likely [E]). They break the contract: no user transcript, no agent-written reply, no tools. U4 (speakers) and U6 (any MCP agent) fail. Community PersonaPlex weights are non-commercial, and Moshi's card says "for research only".
@@ -135,3 +137,73 @@ Without the agent stage, the server's own share is about 0.4 s (best) to 0.8 s (
 4. Streaming STT with semantic endpointing (Kyutai's 125 ms flush trick, not available on Mac today) plus a speculative LLM start. This may reach about 0.6-0.7 s [E], still above 500 ms.
 
 **Needs a human decision:** keep U3 as written and accept that it fails with an agent in the loop, or redefine U3 or the product. Keep S2S as a later provider behind the same interface (D2, I3).
+
+## Addendum 2026-12-06: what v1 shipped and what changed from this analysis
+
+Sections 1-8 stay as written. v1 shipped as `pipeline_local.py` ([#23]): same family (local cascade) and file name, but other parts, four languages instead of English only, and measured numbers. Sources: merged PRs [#16] (noise suppression, VAD), [#19] (AEC), [#20] (speaker change), [#22] (barge-in), [#23] (provider), the [#7 comment] that compares speaker models, and pages linked inline. [M] is measured by those PRs, [E] is extrapolated here. Where a PR body and the merged code could differ I read the code (constants, languages, thread counts) and found no conflict on the points used below.
+
+| Part | This document recommended | Shipped | Why, with source |
+|---|---|---|---|
+| VAD | Silero (`silero-vad`) | Silero through `pysilero-vad` 3.4.1, model inside the wheel (885 KB) | `silero-vad` needs torch. `silero-vad-lite` and `onnxruntime`: wheels up to cp314 only. TEN VAD loaded but did not separate speech from silence or white noise on the test signals [M, synthetic] ([#16]) |
+| Noise suppression | `pywebrtc-audio` | WebRTC NS in `livekit` 1.3 (`rtc.AudioProcessingModule`) | `pywebrtc-audio` 0.2.0 has wheels for cp310 to cp314 only ([PyPI file list](https://pypi.org/pypi/pywebrtc-audio/json), checked). The `livekit` wheel is `py3-none` ([#16]) |
+| AEC | `pywebrtc-audio`, reference = playback | WebRTC AEC3 from the same `livekit` module, reference = playback | No new dependency, no model file. About 55 dB of echo removed on a synthetic digital loopback, no room [M] ([#19]) |
+| Speaker change | WeSpeaker ResNet34 embeddings, Sortformer later | NeMo SpeakerNet (English) through `sherpa-onnx` 2.0.3, cosine 0.65, segments of 1 s or more | On synthetic voices WeSpeaker ResNet34 separated same and other voices by +0.07 at 2 s (too small), CAM++ failed, SpeakerNet gave +0.44 [M]. `onnxruntime` direct has no cp315 wheel ([#7 comment], [#20]) |
+| STT | whisper.cpp `small.en` via `pywhispercpp` | NeMo Canary-180M-Flash int8 through `sherpa-onnx` (en, fr, es, de) | `small.en` is English only. Multilingual whisper small works: 256-328 ms per 4.5-6.7 s utterance, one wrong French word, 8 more packages. Canary: 191-345 ms, 4 of 4 French exact (four utterances, not a word-error benchmark), no new dependency [M] ([#23]) |
+| TTS | Kokoro-82M (`kokoro` >= 0.9.2) | Supertonic 3 int8 through `sherpa-onnx` | `kokoro` 0.9.4 needs torch and transformers. `kokoro-onnx` 0.6.1 needs `onnxruntime` (no cp315 wheel) and `espeakng-loader`. Kokoro in sherpa-onnx 2.0.3 is lexicon-only and cannot speak French; its int8 took 0.85-1.1 s for 1.5-1.8 s of audio [M] ([#23]) |
+| Resampling | not specified (Kokoro is 24 kHz) | `livekit.rtc.AudioResampler`, 44.1 kHz to 16 kHz | Plain interpolation would alias the 8-22 kHz band into speech. The resampler is already loaded for NS ([#23]) |
+| Fallback TTS | Pocket TTS | not built | No Pocket TTS code in the merged tree (I searched it) |
+
+**The constraint behind most deviations.** CI runs CPython 3.15.2 on `macos-26-arm64` with no network at test time ([#16], [#23]). A package without a cp315 macOS arm64 wheel would build from source on CI, so it was rejected. That hit `pywebrtc-audio`, `silero-vad-lite`, `onnxruntime` (latest wheels stop at cp314, 1.32.0), `webrtc-noise-gain` and `webrtcvad` (no macOS wheel). Packages that needed torch: `silero-vad`, `kokoro`, `resemblyzer`, `speechbrain` ([#16], [#23], [#7 comment]). Models are not in wheels, so `scripts/download_models.py` fetches them with pinned sha256 ([#20], [#23]). Read most swaps as fitting this environment, not as proof that the recommended parts are worse. STT is the exception: whisper.cpp installs on cp315 ([#23]) and lost on French quality and dependency count.
+
+**Language.** `small.en` is English only, and this document did not treat language as a criterion. The owner required multilingual support, French included ([#23]). That excludes `.en` models and any TTS that cannot speak French. Shipped: STT in en, fr, es, de ([Canary card](https://huggingface.co/nvidia/canary-180m-flash)), a narrowing from Whisper's 99 languages ([#23]); TTS with 31 languages ([Supertonic 3 card](https://huggingface.co/Supertone/supertonic-3)). The `language` argument of `voice_session_start` picks both, and any other language is `unsupported_language`. The TTS needs 4 diffusion steps: at 2-3, French and German came back garbled in a round trip. French was checked by speaking a sentence with the TTS and feeding it back to the STT: 4 of 4 keywords in 12 of 12 runs [M]. Spanish and German were checked by hand only, exact [M]. All of it is TTS audio, not a French speaker in a room ([#23]).
+
+**Measured numbers of the shipped provider** ([#23], CPython 3.15, an Apple Silicon Mac, CPU only, int8, STT 4 threads and TTS 2 per the code). Inputs were TTS-generated utterances (the PR says so for the STT comparison, not per row). 264, 289, 185 and 222 ms are medians of 6 runs, the others single runs.
+
+| Stage | Section 6 best / typical | Shipped [M] |
+|---|---|---|
+| Endpoint silence | 200 / 400 ms, design value | `SpeechEnd` 360 ms (18 frames) after speech stops on a synthetic signal: 200 ms hangover plus about 160 ms of NS and VAD tail ([#16]) |
+| STT final | 125 / 200 ms | 105-132 ms for 2.3-2.9 s utterances (en, fr, es, de), 185 ms at 4.5 s, 222 ms at 5.9 s, 547 ms at 12 s, 922 ms at 18 s (these three were measured before a 0.3 s padding that adds about 25 ms) |
+| Agent first token | 100 / 280 ms | outside the provider, not measured |
+| TTS first audio | 60 / 200 ms | 264 ms for a 2.3 s English sentence, 289 ms for a 2.8 s French sentence. One whole sentence per chunk, not a streaming first chunk |
+| Output buffer | 15 / 30 ms | not measured |
+| Engine memory | under 2 GB [E] | 1.15-1.18 GB peak RSS, both models loaded |
+| Start, download | not in the budget | `start()` 1.7 s for the first start of a process, 0.74 s after. Download 306 MB (it includes the 23.4 MB speaker model), 377 MB on disk |
+
+Barge-in ([#22]): the `SpeechStart` step took 0.2 ms and `stop()` 0.07 ms, measured once on a development machine. The under-100 ms bound is not asserted as wall-clock time, and one 20 ms block already at the device can still sound.
+
+**Not measured.** A real microphone and room acoustics: every input was synthetic or TTS-generated, so word error on real speech, VAD endpointing and AEC in a room are open ([#16], [#19], [#20], [#23]). An M5 Pro: no number above comes from one, so the M5 Pro rows of section 6 stay [E]. End to end with an agent in the loop: the latency harness is [#11], still open when this was written. whisper.cpp with Core ML. Barge-in on real hardware.
+
+**Verdict.** The original NO still stands. The server share alone is about 0.6-0.95 s ([#23]: endpoint 200-400 ms as a design value, STT 0.1-0.2 s, TTS 0.26-0.29 s, buffer 15-30 ms) against 0.4-0.8 s in section 6 [E]. With the endpoint measured above (360 ms) the measured stages add up to about 0.73-0.87 s before output buffer and agent [E]. Even with the best endpoint of section 6 (200 ms) and the fastest measured STT and TTS, the sum is about 0.57 s [E], over 500 ms with an agent that answers in zero time. This does not show the end-to-end time with a real agent, anything about an M5 Pro, or that no later change (shorter endpoint, streaming first chunk, faster models) could get under 500 ms. The falsifiable test of section 8 is still open: it needs the harness of [#11].
+
+**Licences and obligations of the shipped parts.**
+- Canary-180M-Flash: CC-BY-4.0 on the [model card](https://huggingface.co/nvidia/canary-180m-flash). Credit NVIDIA ([#23]). The card gives no attribution wording, and I did not read the CC-BY-4.0 text.
+- Supertonic 3: sample code MIT, weights OpenRAIL-M ([card](https://huggingface.co/Supertone/supertonic-3)). The card lists no use restrictions and points to a LICENSE file I did not read, so the restrictions are to review ([#23]). Licence of the sherpa-onnx int8 export: not verified.
+- NeMo SpeakerNet: the [NGC card](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/nemo/models/speakerverification_speakernet) says its licence "is covered by the license of the NeMo Toolkit", and the [NeMo LICENSE](https://github.com/NVIDIA/NeMo/blob/main/LICENSE) is Apache-2.0. The card names VoxCeleb 1, VoxCeleb 2 and MUSAN as training data: their terms were not checked. k2-fsa's ONNX conversion has no separate licence statement that [#20] could find.
+- Silero VAD: `pysilero-vad` 3.4.1 is MIT ([PyPI metadata](https://pypi.org/pypi/pysilero-vad/json), [#16]); the Silero repo is MIT (section 4). Whether the bundled ggml conversion has its own notice: not verified, its README names none.
+- sherpa-onnx: Apache-2.0 ([#20]). Licence of the onnxruntime it bundles: not checked.
+- livekit 1.3.0 (NS and AEC3): Apache-2.0 per its [PyPI metadata](https://pypi.org/pypi/livekit/json). Its macOS arm64 wheel ships `livekit/rtc/resources/LICENSE.md`, which opens with the WebRTC authors' BSD-style notice (2011); by that text, binary redistribution must reproduce it. The rest of that file was not reviewed.
+- The espeak-ng question of section 7 no longer applies: neither shipped model uses it ([#23]).
+
+**Known limits that affect the choice.**
+- Non-speech that passes the VAD can give an invented transcript: white noise gave "I don't know, I don't know." The provider drops only silence (peak under 0.005), results with no letter or digit, and clips under 0.1 s. No confidence gate yet ([#23]).
+- An utterance is cut at 20 s and each part is reported final. A cut can fall mid-word. Worst final latency about 1.2 s. Nothing is transcribed during speech ([#23], code).
+- sherpa-onnx 2.0.3 calls `exit()` instead of raising on some corrupt files (`tokens.txt`, `voice.bin`, `tts.json`, exit code 255). A corrupt `.onnx` raises. The first start of a model pair loads it once in a child process, about 0.9 s extra ([#23]).
+- First start about 1.7 s, and `start()` blocks the event loop by design. Canary needs 0.3 s of padding around speech or it can mishear ("Bonsoir" for "Bonjour") ([#23]).
+- Speaker change compares the previous segment only (A, B, A gives three labels), ignores segments under 1 s and merges close voices (cosine 0.74-0.80 for voices about 10% apart). The model is the English one, synthetic voices only ([#20]).
+- The Silero binding fixes 4 compute threads: one 32 ms chunk took 130-250 ms on a 3-vCPU runner and 0.17 ms on a 5-vCPU runner ([#16]).
+
+**Corrections to this document.**
+- Section 6, TTS first chunk (60 / 200 ms): the shipped CPU provider measured 264-289 ms per sentence. The Kokoro Core ML figures (Swift, other chips) did not carry over, and "Python Kokoro: not published" remains true for the `kokoro` package ([#23]).
+- Section 8, "agent text received to first audio about 0.06-0.2 s [E]": measured 0.26-0.29 s ([#23]). Section 6 server share "0.4 to 0.8 s": the shipped parts sum to about 0.6-0.95 s, so the typical end holds and the best case is not reached.
+- Section 4 and 8, `pywebrtc-audio` "arm64 wheels" and `kokoro >= 0.9.2`: the wheels stop at cp314, and `kokoro` pulls torch and transformers ([#16], [#23]). Section 4, Silero "under 1 ms per chunk": true on a laptop (0.1 ms), not on a 3-vCPU runner ([#16]).
+- whisper.cpp `small.en` "122-125 ms" on M5 Max: not reproduced. Multilingual `small` through `pywhispercpp` took 256-328 ms on 4.5-6.7 s utterances ([#23]). Chip, model and clip length differ, so the gap is no proof against the figure.
+- Core ML: nothing new on the "33x" claim (section 7). In sherpa-onnx the CoreML provider ran Canary slower than CPU (361-757 ms vs 191-345 ms, 1.9 GB RSS) ([#23]). whisper.cpp with Core ML was not tested there.
+- Section 4, WeSpeaker "0.723% EER" is on real VoxCeleb speech and says nothing about the +0.07 gap on synthetic voices ([#7 comment]). Section 6, "barge-in stop under 100 ms looks feasible [E]": the software path measured 0.2 ms, the hardware path is not measured ([#22]).
+
+[#7 comment]: https://github.com/xdm67x/open-talk/issues/7#issuecomment-7457076030
+[#11]: https://github.com/xdm67x/open-talk/issues/11
+[#16]: https://github.com/xdm67x/open-talk/pull/16
+[#19]: https://github.com/xdm67x/open-talk/pull/19
+[#20]: https://github.com/xdm67x/open-talk/pull/20
+[#22]: https://github.com/xdm67x/open-talk/pull/22
+[#23]: https://github.com/xdm67x/open-talk/pull/23
