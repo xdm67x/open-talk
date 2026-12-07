@@ -65,27 +65,31 @@ class AudioEngine:
       pipeline, and dropping the head keeps latency bounded; the loss is counted in
       `dropped_frames`.
     - playback: reject NEWEST. `play()` returns how many bytes it accepted and the
-      producer retries the rest (backpressure). Dropping queued speech would clip words
-      and desync the AEC reference, which is the stream of audio that really played.
+      producer retries the rest (backpressure). Dropping queued speech would clip words.
     """
 
-    def __init__(self, factory=sounddevice_factory, capture_frames=50, playback_frames=250):
+    def __init__(self, factory=sounddevice_factory, capture_frames=50, playback_frames=250, on_output=None):
+        """`on_output(pcm)`: called from the output callback with every block exactly as the device gets it, silence
+        included (the echo canceller's reference). It must not block and should not raise: a raise is `last_error`."""
         self._factory = factory  # factory(direction, device, callback) -> stream with start()/close()
+        self._on_output_hook = on_output
         self._streams = []
         self._pending = bytearray()  # playback bytes taken from the queue, not yet played
         self._lock = threading.Lock()  # _pending and the queue pulls: _on_output vs clear_playback, never nested
-        self.position = 0  # samples of queued audio handed to the device (silence excluded): AEC reference clock
+        self.position = 0  # samples of queued audio handed to the device (silence excluded): the playback progress clock
         self.capture_queue = queue.Queue(capture_frames)
         self.playback_queue = queue.Queue(playback_frames)
         self.dropped_frames = 0
         self.last_error = None  # last exception caught inside a callback
+        self.paused = False  # True: the device plays silence and the queue waits, untouched (barge-in verification)
+        self.round_trip_ms = 0.0  # input + output latency PortAudio reports for the open streams (0 when unknown)
 
     def start(self, device_in=None, device_out=None) -> None:
         """Open and start both streams; on any failure close what was opened and raise AudioError."""
         if self._streams:
             raise AudioError("audio engine already started")
         self.position = self.dropped_frames = 0
-        self.last_error = None
+        self.last_error, self.paused = None, False
         self.clear_playback()
         _drain(self.capture_queue)
         try:
@@ -99,6 +103,8 @@ class AudioEngine:
         except Exception as exc:
             self.stop()
             raise AudioError(f"cannot start 16 kHz mono {direction} stream on device {device!r}: {exc}") from exc
+        # sounddevice gives each stream's actual latency in seconds (macOS, latency 'high': ~100 ms in, 10-25 ms out)
+        self.round_trip_ms = sum(float(getattr(s, "latency", 0) or 0) for s in self._streams) * 1000
 
     def stop(self) -> None:
         """Close every stream (aborting pending buffers) so the devices are released. Never raises."""
@@ -148,18 +154,26 @@ class AudioEngine:
 
     def _on_output(self, outdata, frames, _time, status):
         want = frames * SAMPLE_WIDTH
+        chunk, paused = b"", self.paused  # read once: the pump may flip it meanwhile
         with self._lock:  # one critical section with clear_playback: a taken frame cannot outlive a flush
             try:
-                while len(self._pending) < want:
+                while not paused and len(self._pending) < want:
                     self._pending += self.playback_queue.get_nowait()
             except queue.Empty:
                 pass
             except Exception as exc:  # noqa: BLE001 - a raise would crash the PortAudio thread
                 self.last_error = exc
-            chunk = bytes(self._pending[:want])
-            del self._pending[: len(chunk)]
-        outdata[:] = chunk.ljust(want, b"\0")  # underrun plays silence
+            if not paused:
+                chunk = bytes(self._pending[:want])
+                del self._pending[: len(chunk)]
+        block = chunk.ljust(want, b"\0")  # underrun or pause: silence
+        outdata[:] = block
         self.position += len(chunk) // SAMPLE_WIDTH
+        if self._on_output_hook:
+            try:
+                self._on_output_hook(block)
+            except Exception as exc:  # noqa: BLE001 - a raise would crash the PortAudio thread
+                self.last_error = exc
 
 
 class MockStream:

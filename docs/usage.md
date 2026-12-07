@@ -64,8 +64,24 @@ returns `{seq, type, payload}[]`, consuming them).
 Events (server -> client): `voice/transcript`, `voice/interrupt_detected`, `voice/speaker_changed`,
 `voice/error`, as `voice/*` notifications (best effort) and reliably via `voice_next_event`.
 `voice_session_status` returns `latency_ms`: recent per-turn samples (ms) of the stages
-`capture`, `vad`, `stt`, `client`, `first_audio`, `end_to_end`. Barge-in
-cuts playback within one 20 ms frame and emits `voice/interrupt_detected` once.
+`capture`, `vad`, `stt`, `client`, `first_audio`, `end_to_end`; and `false_barge_ins` (below).
+
+The agent does not react to its own voice (`src/parley_mcp/bargein.py`, after Ström & Seneff,
+"Intelligent barge-in", ICSLP 2000; LiveKit's false-interruption resume; Unmute's AEC warm-up):
+- The echo canceller's reference is every block the speaker plays, silence included, straight from
+  the output callback, so its alignment with the microphone never moves between replies.
+- Speech heard while the agent may be in the microphone (it plays, or stopped less than a device
+  round trip + 120 ms ago) pauses the agent at once (within one 20 ms frame of the VAD's start,
+  as a barge-in used to stop it) but is held back. Still there once the agent's echo has drained:
+  it is a barge-in (playback flushed, `voice/interrupt_detected` once, the held audio transcribed).
+  Gone with the echo: the agent resumes where it paused, no event, no transcript, and
+  `false_barge_ins` counts it.
+- Each false start in a reply doubles the speech the next one needs before it pauses the agent;
+  during the first 3 s of agent audio (echo canceller converging) one strike is given up front;
+  after 3, the rest of the reply cannot be interrupted by voice rather than stutter.
+- Cost: a real barge-in is committed (flush, event, transcript) one echo drain later than the
+  pause (~0.25 s with PortAudio's default 'high' input latency on macOS); a word shorter than that
+  drain is taken for echo and the agent resumes.
 
 ### Multi-session
 
