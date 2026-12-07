@@ -6,7 +6,7 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from parley_mcp.audio import (
+from parlai_mcp.audio import (
     FRAME_BYTES,
     FRAME_SAMPLES,
     AudioEngine,
@@ -19,7 +19,7 @@ from parley_mcp.audio import (
 @pytest.mark.anyio
 async def test_device_listing_returns_a_list():
     assert isinstance(device_list(), list)  # [] on a headless CI runner is fine
-    params = StdioServerParameters(command=sys.executable, args=["-m", "parley_mcp"])
+    params = StdioServerParameters(command=sys.executable, args=["-m", "parlai_mcp"])
     async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
         await client.initialize()
         result = await client.call_tool("voice_devices_list", {})

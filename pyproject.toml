@@ -1,5 +1,5 @@
 [project]
-name = "parley-mcp"
+name = "parlai-mcp"
 version = "0.1.0"
 description = "Local speech-to-speech MCP server (stdio)"
 readme = "README.md"
@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 dependencies = ["mcp>=2.3,<3", "sounddevice>=0.5", "livekit>=1.3,<2", "pysilero-vad>=3.4,<4", "sherpa-onnx>=2.0,<3", "numpy>=2"]
 
 [project.scripts]
-parley-mcp = "parley_mcp.server:main"
+parlai-mcp = "parlai_mcp.server:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]

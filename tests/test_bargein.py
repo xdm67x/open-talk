@@ -1,6 +1,6 @@
 import pytest
 
-from parley_mcp.bargein import (
+from parlai_mcp.bargein import (
     CONFIRM,
     CONFIRM_FRAMES,
     MAX_DRAIN_FRAMES,
@@ -11,7 +11,7 @@ from parley_mcp.bargein import (
     Candidate,
     drain_frames,
 )
-from parley_mcp.processing import SpeechStart
+from parlai_mcp.processing import SpeechStart
 
 DRAIN = 6
 

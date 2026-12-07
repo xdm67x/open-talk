@@ -8,7 +8,7 @@ from mcp import Client, types
 from mcp.client.stdio import StdioServerParameters
 from mcp.shared.message import SessionMessage
 
-from parley_mcp import prompts, server, tools  # noqa: F401  (importing registers the prompt)
+from parlai_mcp import prompts, server, tools  # noqa: F401  (importing registers the prompt)
 
 pytestmark = pytest.mark.anyio
 
@@ -52,7 +52,7 @@ async def connected(era="legacy"):  # raw JSON-RPC peer <-> server.serve() over 
 
 @pytest.mark.parametrize(("mode", "version"), [("legacy", "2025-11-25"), ("auto", "2026-07-28")])
 async def test_stdio_lists_and_calls_ping_on_both_eras(mode, version):
-    params = StdioServerParameters(command=sys.executable, args=["-m", "parley_mcp"])
+    params = StdioServerParameters(command=sys.executable, args=["-m", "parlai_mcp"])
     async with Client(params, mode=mode) as client:
         assert client.protocol_version == version
         assert "ping" in [t.name for t in (await client.list_tools()).tools]
@@ -61,8 +61,8 @@ async def test_stdio_lists_and_calls_ping_on_both_eras(mode, version):
         assert '"pong": true' in ping.content[0].text
         unknown = await client.call_tool("nope", {})  # error boundary: a tool result, not a protocol error
         assert unknown.is_error and unknown.content[0].text.startswith("nope failed:")
-        assert "parley-voice-loop" in [p.name for p in (await client.list_prompts()).prompts]
-        prompt = await client.get_prompt("parley-voice-loop")
+        assert "parlai-voice-loop" in [p.name for p in (await client.list_prompts()).prompts]
+        prompt = await client.get_prompt("parlai-voice-loop")
         assert prompt.messages[0].content.text == server.VOICE_LOOP_PROTOCOL
         assert client.server_capabilities.prompts is not None  # announced because on_list_prompts is set
         assert server.VOICE_LOOP_PROTOCOL in (client.instructions or "")  # the handshake carries the full protocol
@@ -72,7 +72,7 @@ async def test_dropped_in_tool_module_is_discovered(tmp_path, monkeypatch):
     server.discover()  # registers ping before TOOLS is swapped for a throwaway copy
     monkeypatch.setattr(server, "TOOLS", dict(server.TOOLS))
     (tmp_path / "dropped_in.py").write_text(
-        "from parley_mcp.server import tool\n\n\n@tool()\nasync def dropped_in():\n    return {}\n"
+        "from parlai_mcp.server import tool\n\n\n@tool()\nasync def dropped_in():\n    return {}\n"
     )
     monkeypatch.setattr(tools, "__path__", [*tools.__path__, str(tmp_path)])
     server.discover()
@@ -120,8 +120,8 @@ async def test_notification_handlers_start_in_arrival_order_and_do_not_block_eac
 async def test_prompts_list_and_get_voice_loop(era):
     async with connected(era) as (request, _, _):
         listed = (await request("prompts/list"))["prompts"]
-        assert "parley-voice-loop" in [p["name"] for p in listed]
-        got = await request("prompts/get", {"name": "parley-voice-loop"})
+        assert "parlai-voice-loop" in [p["name"] for p in listed]
+        got = await request("prompts/get", {"name": "parlai-voice-loop"})
     assert got["description"]  # filled from the registered prompt's docstring
     (message,) = got["messages"]
     assert message["role"] == "user" and message["content"]["type"] == "text"
@@ -143,7 +143,7 @@ async def test_unknown_prompt_is_invalid_params_and_the_server_survives(era):
 @pytest.mark.parametrize("era", ERAS)
 async def test_prompt_with_unexpected_argument_is_invalid_params(era):
     async with connected(era) as (request, _, _):
-        bad = await request("prompts/get", {"name": "parley-voice-loop", "arguments": {"lang": "fr"}})
+        bad = await request("prompts/get", {"name": "parlai-voice-loop", "arguments": {"lang": "fr"}})
     assert isinstance(bad, types.JSONRPCError) and bad.error.code == types.INVALID_PARAMS
 
 

@@ -1,4 +1,4 @@
-from parley_mcp.server import main
+from parlai_mcp.server import main
 
 # Guarded: discover() imports every module of the package, including this one.
 if __name__ == "__main__":

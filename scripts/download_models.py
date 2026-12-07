@@ -1,7 +1,7 @@
 """Download the pinned model files: `uv run scripts/download_models.py`.
 
 The only code in the project that touches the network, and only to fetch model files (never audio).
-Files go to $PARLEY_MODEL_DIR or else ~/.cache/parley/ (the same default as src/parley_mcp/speaker.py).
+Files go to $PARLAI_MODEL_DIR or else ~/.cache/parlai/ (the same default as src/parlai_mcp/speaker.py).
 No model groups: the production default is already small (306 MB to download, 377 MB on disk: speaker 23 MB,
 Canary STT 154 MB, Supertonic TTS 129 MB), so CI tests the very models users run and downloads all of them.
 A .tar.bz2 is checked against its pinned sha256 BEFORE it is read, extracted member by member (regular files and
@@ -18,7 +18,7 @@ import tempfile
 import urllib.request
 from pathlib import Path, PurePosixPath
 
-MODEL_DIR_ENV = "PARLEY_MODEL_DIR"
+MODEL_DIR_ENV = "PARLAI_MODEL_DIR"
 ARCHIVE_MARK = ".archive-sha256"  # written into an extracted directory: which pinned archive it came from
 RELEASES = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 # (name, url, sha256): a file, or for a .tar.bz2 the directory it extracts to. Each sha256 was computed over the real
@@ -105,7 +105,7 @@ def install(name: str, url: str, sha256: str, directory: Path) -> None:
 
 
 def main() -> None:
-    directory = Path(os.environ.get(MODEL_DIR_ENV) or Path.home() / ".cache" / "parley")
+    directory = Path(os.environ.get(MODEL_DIR_ENV) or Path.home() / ".cache" / "parlai")
     directory.mkdir(parents=True, exist_ok=True)
     for model in MODELS:
         install(*model, directory)

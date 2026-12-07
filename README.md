@@ -1,9 +1,9 @@
-# parley
+# parlai
 
 Local speech-to-speech MCP server for AI agents: stdio only (no network port),
 macOS / Apple Silicon, built on the low-level [`mcp`](https://github.com/modelcontextprotocol/python-sdk)
 SDK. Full-duplex voice sessions with barge-in, real local STT/TTS (or a fake
-engine for tests); design in [issue #1](https://github.com/xdm67x/parley/issues/1).
+engine for tests); design in [issue #1](https://github.com/xdm67x/parlai/issues/1).
 
 ## Tools & events
 
@@ -13,7 +13,7 @@ Ten tools: `ping`, `voice_devices_list`, `voice_session_start`, `voice_session_s
 notifications with the agent's own PCM), `voice_next_event` (polls the event queue,
 `timeout_ms` <= 30000, returns `{seq, type, payload}[]`).
 
-One prompt: `parley-voice-loop` (`prompts/get`) returns the full voice-loop protocol — the
+One prompt: `parlai-voice-loop` (`prompts/get`) returns the full voice-loop protocol — the
 listen-and-reply loop to run in a dedicated sub-agent, event handling, backchannels and
 barge-in etiquette. The handshake instructions (`initialize` / `server/discover`) carry the same
 protocol in full and point at the prompt.
@@ -29,7 +29,7 @@ per-turn samples of `capture`, `vad`, `stt`, `client`, `first_audio`, `end_to_en
 
 With speakers (or a headset that leaks), the microphone hears the agent. Its residual echo must
 neither cut the agent off (a false barge-in) nor come back as a transcript it would answer.
-Three layers, in [`aec.py`](src/parley_mcp/aec.py) and [`bargein.py`](src/parley_mcp/bargein.py):
+Three layers, in [`aec.py`](src/parlai_mcp/aec.py) and [`bargein.py`](src/parlai_mcp/bargein.py):
 
 1. **A continuous echo-canceller reference.** WebRTC AEC3 gets every block the speaker plays,
    silence included, straight from the output callback, so the n-th 10 ms of microphone is always
@@ -68,12 +68,12 @@ stopped one, reopening its devices and engine.
 Needs [uv](https://docs.astral.sh/uv/).
 
 ```sh
-git clone https://github.com/xdm67x/parley && cd parley
+git clone https://github.com/xdm67x/parlai && cd parlai
 uv sync
-uv run parley-mcp   # waits for JSON-RPC on stdin
+uv run parlai-mcp   # waits for JSON-RPC on stdin
 ```
 
-`uv tool install .` (or `pipx install .`) puts `parley-mcp` on your PATH.
+`uv tool install .` (or `pipx install .`) puts `parlai-mcp` on your PATH.
 
 ## MCP client configuration
 
@@ -85,11 +85,11 @@ Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json
 ```json
 {
   "mcpServers": {
-    "parley": {
+    "parlai": {
       "command": "uv",
-      "args": ["run", "--directory", "/absolute/path/to/parley", "parley-mcp"],
+      "args": ["run", "--directory", "/absolute/path/to/parlai", "parlai-mcp"],
       "env": {
-        "PARLEY_ENGINE": "pipeline_local"
+        "PARLAI_ENGINE": "pipeline_local"
       }
     }
   }
@@ -100,36 +100,36 @@ Mistral Vibe (`~/.vibe/config.toml`, restart Vibe Desktop afterwards):
 
 ```toml
 [[mcp_servers]]
-name = "parley"
+name = "parlai"
 transport = "stdio"
 command = "uv"
-args = ["run", "--directory", "/absolute/path/to/parley", "parley-mcp"]
+args = ["run", "--directory", "/absolute/path/to/parlai", "parlai-mcp"]
 
 [mcp_servers.env]
-PARLEY_ENGINE = "pipeline_local"
+PARLAI_ENGINE = "pipeline_local"
 ```
 
 Any MCP client that supports stdio servers and per-server environment variables
-works the same way: set `command`/`args` to launch `parley-mcp` and pass
-`PARLEY_ENGINE` in the server's `env`.
+works the same way: set `command`/`args` to launch `parlai-mcp` and pass
+`PARLAI_ENGINE` in the server's `env`.
 
 ## Speech engine
 
-The engine is chosen by `PARLEY_ENGINE` (env var or `"engine"` key in the JSON
-file named by `PARLEY_CONFIG`):
+The engine is chosen by `PARLAI_ENGINE` (env var or `"engine"` key in the JSON
+file named by `PARLAI_CONFIG`):
 
 | Engine | What it does |
 |---|---|
 | `fake` (default) | No models, no audio: `voice_speak_text` emits silent frames, STT always returns `"fake transcript"`. For tests and CI only. |
-| `pipeline_local` | Real local speech: NeMo Canary-180M-Flash int8 (STT, en/fr/es/de) + Supertonic 3 int8 (TTS, 31 languages) via sherpa-onnx. Models must be downloaded first: `uv run scripts/download_models.py` (~306 MB to `~/.cache/parley/`). |
+| `pipeline_local` | Real local speech: NeMo Canary-180M-Flash int8 (STT, en/fr/es/de) + Supertonic 3 int8 (TTS, 31 languages) via sherpa-onnx. Models must be downloaded first: `uv run scripts/download_models.py` (~306 MB to `~/.cache/parlai/`). |
 
-Related env vars: `PARLEY_STT_MODEL`, `PARLEY_TTS_MODEL` (model directories),
-`PARLEY_VOICE_ID` (default TTS voice, e.g. `F1`…`M5`), `PARLEY_MODEL_DIR`
-(model cache location, default `~/.cache/parley`).
+Related env vars: `PARLAI_STT_MODEL`, `PARLAI_TTS_MODEL` (model directories),
+`PARLAI_VOICE_ID` (default TTS voice, e.g. `F1`…`M5`), `PARLAI_MODEL_DIR`
+(model cache location, default `~/.cache/parlai`).
 
-Every module under `src/parley_mcp/` is imported at startup: add tools with
+Every module under `src/parlai_mcp/` is imported at startup: add tools with
 `@tool()`, prompts with `@prompt()`, and custom notifications with
-`@notification("method")` from `parley_mcp.server`. Logs are JSON lines on
+`@notification("method")` from `parlai_mcp.server`. Logs are JSON lines on
 stderr; stdout is JSON-RPC only.
 
 ## Usage

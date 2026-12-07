@@ -6,12 +6,12 @@ from test_aec_speaker import pcm, silence, speech, tracker  # noqa: F401 - track
 from test_server import connected
 from test_session import call, received
 
-from parley_mcp import audio
-from parley_mcp import session as session_mod
-from parley_mcp.audio import FRAME_BYTES
-from parley_mcp.processing import FRAME_MS, ProcessingCore, SpeechEnd, SpeechStart
-from parley_mcp.providers.fake import TRANSCRIPT, FakeEngine
-from parley_mcp.session import ERRORS, STAGES, load_config, sessions
+from parlai_mcp import audio
+from parlai_mcp import session as session_mod
+from parlai_mcp.audio import FRAME_BYTES
+from parlai_mcp.processing import FRAME_MS, ProcessingCore, SpeechEnd, SpeechStart
+from parlai_mcp.providers.fake import TRANSCRIPT, FakeEngine
+from parlai_mcp.session import ERRORS, STAGES, load_config, sessions
 
 pytestmark = pytest.mark.anyio
 SECRET = "/home/someone/models/secret.onnx"

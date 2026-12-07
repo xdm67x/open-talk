@@ -15,7 +15,7 @@ jobs:
       - run: uv run ruff check .
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/parley
+          path: ~/.cache/parlai
           key: models-${{ hashFiles('scripts/download_models.py') }}
       - run: uv run scripts/download_models.py
       - run: uv run pytest

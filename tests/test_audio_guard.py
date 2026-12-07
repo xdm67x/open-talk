@@ -1,6 +1,6 @@
 import pytest
 
-from parley_mcp import audio
+from parlai_mcp import audio
 
 
 def test_the_conftest_guard_refuses_to_open_a_real_audio_device(no_real_audio_device):

@@ -200,10 +200,10 @@ Barge-in ([#22]): the `SpeechStart` step took 0.2 ms and `stop()` 0.07 ms, measu
 - Core ML: nothing new on the "33x" claim (section 7). In sherpa-onnx the CoreML provider ran Canary slower than CPU (361-757 ms vs 191-345 ms, 1.9 GB RSS) ([#23]). whisper.cpp with Core ML was not tested there.
 - Section 4, WeSpeaker "0.723% EER" is on real VoxCeleb speech and says nothing about the +0.07 gap on synthetic voices ([#7 comment]). Section 6, "barge-in stop under 100 ms looks feasible [E]": the software path measured 0.2 ms, the hardware path is not measured ([#22]).
 
-[#7 comment]: https://github.com/xdm67x/parley/issues/7#issuecomment-7457076030
-[#11]: https://github.com/xdm67x/parley/issues/11
-[#16]: https://github.com/xdm67x/parley/pull/16
-[#19]: https://github.com/xdm67x/parley/pull/19
-[#20]: https://github.com/xdm67x/parley/pull/20
-[#22]: https://github.com/xdm67x/parley/pull/22
-[#23]: https://github.com/xdm67x/parley/pull/23
+[#7 comment]: https://github.com/xdm67x/parlai/issues/7#issuecomment-7457076030
+[#11]: https://github.com/xdm67x/parlai/issues/11
+[#16]: https://github.com/xdm67x/parlai/pull/16
+[#19]: https://github.com/xdm67x/parlai/pull/19
+[#20]: https://github.com/xdm67x/parlai/pull/20
+[#22]: https://github.com/xdm67x/parlai/pull/22
+[#23]: https://github.com/xdm67x/parlai/pull/23

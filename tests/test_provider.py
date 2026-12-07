@@ -11,13 +11,13 @@ from test_server import connected
 from test_session import call, received
 from test_wiring import devices, events_until  # noqa: F401 - devices: a fixture, mock audio devices
 
-from parley_mcp.audio import FRAME_BYTES, RATE
-from parley_mcp.engine import AudioOut, Transcript
-from parley_mcp.protocol import ContractError
-from parley_mcp.providers import pipeline_local as pl
-from parley_mcp.providers.pipeline_local import PipelineError, PipelineLocalEngine
-from parley_mcp.session import ERRORS, load_config, sessions
-from parley_mcp.speaker import default_model_path
+from parlai_mcp.audio import FRAME_BYTES, RATE
+from parlai_mcp.engine import AudioOut, Transcript
+from parlai_mcp.protocol import ContractError
+from parlai_mcp.providers import pipeline_local as pl
+from parlai_mcp.providers.pipeline_local import PipelineError, PipelineLocalEngine
+from parlai_mcp.session import ERRORS, load_config, sessions
+from parlai_mcp.speaker import default_model_path
 
 pytestmark = pytest.mark.anyio
 FILES = [(pl.STT_DIR, pl.STT_FILES), (pl.TTS_DIR, pl.TTS_FILES)]
@@ -125,7 +125,7 @@ def test_a_corrupt_model_file_cannot_end_the_process(models, tmp_path):
 
 
 async def test_a_session_started_with_the_real_engine_by_env_speaks_and_hears_french(devices, models, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(sessions, "config", load_config({"PARLEY_ENGINE": "pipeline_local"}))
+    monkeypatch.setattr(sessions, "config", load_config({"PARLAI_ENGINE": "pipeline_local"}))
     async with connected() as (request, _, _):
         sid = (await call(request, "voice_session_start", aec=False, language="fr"))[1]["session_id"]
         assert not (await call(request, "voice_speak_text", session_id=sid, text="Bonjour, comment puis-je vous aider ?"))[0]
@@ -153,7 +153,7 @@ async def test_a_session_started_with_the_real_engine_by_env_speaks_and_hears_fr
 
 
 async def test_refusals_and_missing_models_are_voice_errors_without_paths_and_the_server_keeps_serving(devices, tmp_path, monkeypatch):  # noqa: F811
-    config = load_config({"PARLEY_ENGINE": "pipeline_local", "PARLEY_STT_MODEL": str(tmp_path / "stt"), "PARLEY_TTS_MODEL": str(tmp_path / "tts")})
+    config = load_config({"PARLAI_ENGINE": "pipeline_local", "PARLAI_STT_MODEL": str(tmp_path / "stt"), "PARLAI_TTS_MODEL": str(tmp_path / "tts")})
     monkeypatch.setattr(sessions, "config", config)
     cases = [("pipeline_local", "en", "engine_error", ERRORS["engine_error"]), ("typo", "en", "engine_error", ERRORS["engine_error"]),
              ("pipeline_local", "it", "unsupported_language", "unsupported language: this engine speaks en, fr, es, de")]
@@ -180,7 +180,7 @@ def test_text_with_nothing_pronounceable_is_a_client_error_not_silence(models):
 
 
 async def test_a_reply_with_nothing_to_say_is_a_tool_error_and_the_session_does_not_wait_for_audio(devices, models, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(sessions, "config", load_config({"PARLEY_ENGINE": "pipeline_local"}))
+    monkeypatch.setattr(sessions, "config", load_config({"PARLAI_ENGINE": "pipeline_local"}))
     async with connected() as (request, _, _):
         sid = (await call(request, "voice_session_start", aec=False))[1]["session_id"]
         err, text = await call(request, "voice_speak_text", session_id=sid, text="...")

@@ -563,7 +563,7 @@ wheels = [
 ]
 
 [[package]]
-name = "parley-mcp"
+name = "parlai-mcp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

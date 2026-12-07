@@ -1,4 +1,4 @@
-# Usage: run parley with any MCP agent
+# Usage: run parlai with any MCP agent
 
 Local speech-to-speech MCP server: stdio only, all inference on the machine, macOS / Apple Silicon.
 Design and market analysis: [market-analysis.md](market-analysis.md).
@@ -8,12 +8,12 @@ Design and market analysis: [market-analysis.md](market-analysis.md).
 Needs [uv](https://docs.astral.sh/uv/) and Python >= 3.11.
 
 ```sh
-git clone https://github.com/xdm67x/parley && cd parley
+git clone https://github.com/xdm67x/parlai && cd parlai
 uv sync
-uv run parley-mcp   # waits for JSON-RPC on stdin; logs are JSON lines on stderr
+uv run parlai-mcp   # waits for JSON-RPC on stdin; logs are JSON lines on stderr
 ```
 
-`uv tool install .` (or `pipx install .`) puts `parley-mcp` on your PATH.
+`uv tool install .` (or `pipx install .`) puts `parlai-mcp` on your PATH.
 
 ## Model provisioning (real speech engine)
 
@@ -23,12 +23,12 @@ The default engine `fake` answers instantly and needs no model (CI uses it). For
 uv run scripts/download_models.py   # 306 MB download, 377 MB on disk, sha256-pinned
 ```
 
-Files land in `$PARLEY_MODEL_DIR` or `~/.cache/parley/`: NeMo SpeakerNet (speaker change,
+Files land in `$PARLAI_MODEL_DIR` or `~/.cache/parlai/`: NeMo SpeakerNet (speaker change,
 23 MB), Canary-180M-Flash int8 (STT, en/fr/es/de, 154 MB), Supertonic 3 int8 (TTS, 31 languages,
 10 voices `F1`-`F5`/`M1`-`M5`, 129 MB). Select the real engine via the environment:
 
 ```sh
-PARLEY_ENGINE=pipeline_local uv run parley-mcp
+PARLAI_ENGINE=pipeline_local uv run parlai-mcp
 ```
 
 Missing or corrupt models surface as a `voice/error` (`engine_error`), never a crash.
@@ -38,18 +38,18 @@ Missing or corrupt models surface as a `voice/error` (`engine_error`), never a c
 ```json
 {
   "mcpServers": {
-    "parley": {
+    "parlai": {
       "command": "uv",
-      "args": ["run", "--directory", "/absolute/path/to/parley", "parley-mcp"]
+      "args": ["run", "--directory", "/absolute/path/to/parlai", "parlai-mcp"]
     }
   }
 }
 ```
 
-Server configuration is environment-only (never session arguments): `PARLEY_ENGINE`
-(`fake` default | `pipeline_local`), `PARLEY_STT_MODEL`, `PARLEY_TTS_MODEL`,
-`PARLEY_VOICE_ID`, `PARLEY_DEVICE_IN`, `PARLEY_DEVICE_OUT`, or a JSON file named by
-`PARLEY_CONFIG` with the same keys.
+Server configuration is environment-only (never session arguments): `PARLAI_ENGINE`
+(`fake` default | `pipeline_local`), `PARLAI_STT_MODEL`, `PARLAI_TTS_MODEL`,
+`PARLAI_VOICE_ID`, `PARLAI_DEVICE_IN`, `PARLAI_DEVICE_OUT`, or a JSON file named by
+`PARLAI_CONFIG` with the same keys.
 
 ## Contract summary
 
@@ -66,7 +66,7 @@ Events (server -> client): `voice/transcript`, `voice/interrupt_detected`, `voic
 `voice_session_status` returns `latency_ms`: recent per-turn samples (ms) of the stages
 `capture`, `vad`, `stt`, `client`, `first_audio`, `end_to_end`; and `false_barge_ins` (below).
 
-The agent does not react to its own voice (`src/parley_mcp/bargein.py`, after Ström & Seneff,
+The agent does not react to its own voice (`src/parlai_mcp/bargein.py`, after Ström & Seneff,
 "Intelligent barge-in", ICSLP 2000; LiveKit's false-interruption resume; Unmute's AEC warm-up):
 - The echo canceller's reference is every block the speaker plays, silence included, straight from
   the output callback, so its alignment with the microphone never moves between replies.
@@ -100,7 +100,7 @@ default devices, prints every event, and answers each final transcript with `voi
 
 ```sh
 uv run examples/demo_agent.py 3                                  # 3 turns, fake engine
-PARLEY_ENGINE=pipeline_local uv run examples/demo_agent.py    # real speech, until Ctrl-C
+PARLAI_ENGINE=pipeline_local uv run examples/demo_agent.py    # real speech, until Ctrl-C
 ```
 
 ## Latency harness
@@ -121,7 +121,7 @@ The headline requirement is end-to-end latency < 500 ms in real conditions; CI c
 pipeline latency, so this is a manual procedure, run by a human on the M5 Pro:
 
 1. `uv sync` and `uv run scripts/download_models.py` on the MacBook Pro M5 Pro.
-2. Run `PARLEY_ENGINE=pipeline_local uv run examples/measure_latency.py --turns 20`.
+2. Run `PARLAI_ENGINE=pipeline_local uv run examples/measure_latency.py --turns 20`.
    The harness uses the default microphone and speaker: each turn's synthetic utterance is played
    on the speaker and heard back by the real microphone (the harness starts sessions with
    `aec: false` so the utterance is not cancelled as echo).

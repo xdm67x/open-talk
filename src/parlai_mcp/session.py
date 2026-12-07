@@ -19,17 +19,17 @@ from types import SimpleNamespace
 
 import anyio
 
-from parley_mcp import audio, bargein, processing, protocol, server
-from parley_mcp.aec import EchoCanceller
-from parley_mcp.bargein import CONFIRM, PAUSE, REJECT, Candidate
-from parley_mcp.engine import AudioOut, Transcript
-from parley_mcp.playback import PlaybackController
-from parley_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
-from parley_mcp.protocol import ContractError, parse
-from parley_mcp.providers.fake import FakeEngine
-from parley_mcp.speaker import SpeakerTracker
+from parlai_mcp import audio, bargein, processing, protocol, server
+from parlai_mcp.aec import EchoCanceller
+from parlai_mcp.bargein import CONFIRM, PAUSE, REJECT, Candidate
+from parlai_mcp.engine import AudioOut, Transcript
+from parlai_mcp.playback import PlaybackController
+from parlai_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
+from parlai_mcp.protocol import ContractError, parse
+from parlai_mcp.providers.fake import FakeEngine
+from parlai_mcp.speaker import SpeakerTracker
 
-log = logging.getLogger("parley_mcp.session")
+log = logging.getLogger("parlai_mcp.session")
 
 # Latency stages of one turn in pipeline order; END_TO_END is the figure of the whole turn. Voice defines each one.
 CAPTURE, VAD, STT, CLIENT, FIRST_AUDIO, END_TO_END = "capture", "vad", "stt", "client", "first_audio", "end_to_end"
@@ -52,15 +52,15 @@ CONFIG_KEYS = ("engine", "stt_model", "tts_model", "voice_id", "device_in", "dev
 
 
 def load_config(env=None) -> dict:
-    """PARLEY_<KEY> env vars over the optional JSON file named by PARLEY_CONFIG. Never from session arguments."""
+    """PARLAI_<KEY> env vars over the optional JSON file named by PARLAI_CONFIG. Never from session arguments."""
     env = os.environ if env is None else env
     data = {}
-    if path := env.get("PARLEY_CONFIG"):
+    if path := env.get("PARLAI_CONFIG"):
         try:
             data = dict(json.loads(Path(path).read_text()))
         except (OSError, ValueError, TypeError) as exc:  # a bad file must not crash the server; keep its path out of logs
             log.warning("config file ignored: %s", type(exc).__name__)
-    return {k: env.get(f"PARLEY_{k.upper()}", data.get(k)) for k in CONFIG_KEYS}
+    return {k: env.get(f"PARLAI_{k.upper()}", data.get(k)) for k in CONFIG_KEYS}
 
 
 class Session:
@@ -130,10 +130,10 @@ class SessionManager:
         if name == "fake":
             return FakeEngine()
         if name == "pipeline_local":
-            from parley_mcp.providers.pipeline_local import PipelineLocalEngine
+            from parlai_mcp.providers.pipeline_local import PipelineLocalEngine
 
             return PipelineLocalEngine(self.config.get("stt_model"), self.config.get("tts_model"), self.config.get("voice_id"))
-        raise ValueError(f"unknown engine {name!r}: PARLEY_ENGINE (or `engine` in the config file) must be fake or pipeline_local")
+        raise ValueError(f"unknown engine {name!r}: PARLAI_ENGINE (or `engine` in the config file) must be fake or pipeline_local")
 
     def _device(self, value, way: str):
         if value is None:
@@ -358,7 +358,7 @@ class Voice:
         self._frames = self._end_ms = 0
         self._reported, self._seen_error, self.closed = {}, None, False
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="parley-pump", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="parlai-pump", daemon=True)
 
     def start(self) -> None:
         """Open devices and engine, start the pump. On failure release what was opened; raise a generic ContractError."""

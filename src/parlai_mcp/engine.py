@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from parley_mcp.protocol import AudioFormat
+from parlai_mcp.protocol import AudioFormat
 
 
 @dataclass(frozen=True)

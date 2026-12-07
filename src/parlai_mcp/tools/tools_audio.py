@@ -1,5 +1,5 @@
-from parley_mcp import audio
-from parley_mcp.server import tool
+from parlai_mcp import audio
+from parlai_mcp.server import tool
 
 
 @tool()

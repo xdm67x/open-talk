@@ -5,7 +5,7 @@ Entry points: PlaybackController (expect_audio, play, pause, resume, stop, is_pl
 
 import threading
 
-from parley_mcp.audio import FRAME_BYTES, SAMPLE_WIDTH, AudioEngine
+from parlai_mcp.audio import FRAME_BYTES, SAMPLE_WIDTH, AudioEngine
 
 
 class PlaybackController:

@@ -21,12 +21,12 @@ import numpy as np
 import sherpa_onnx
 from livekit import rtc
 
-from parley_mcp.audio import RATE, SAMPLE_WIDTH
-from parley_mcp.engine import AudioOut, AudioStream, SpeechEngine, Transcript
-from parley_mcp.protocol import ContractError
-from parley_mcp.speaker import default_model_path
+from parlai_mcp.audio import RATE, SAMPLE_WIDTH
+from parlai_mcp.engine import AudioOut, AudioStream, SpeechEngine, Transcript
+from parlai_mcp.protocol import ContractError
+from parlai_mcp.speaker import default_model_path
 
-log = logging.getLogger("parley_mcp.pipeline_local")
+log = logging.getLogger("parlai_mcp.pipeline_local")
 
 STT_DIR = "sherpa-onnx-nemo-canary-180m-flash-en-es-de-fr-int8"
 TTS_DIR = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11"
@@ -106,7 +106,7 @@ class PipelineLocalEngine(SpeechEngine):
     """
 
     def __init__(self, stt_model: str | Path | None = None, tts_model: str | Path | None = None, voice_id: str | None = None):
-        base = default_model_path().parent  # PARLEY_MODEL_DIR or ~/.cache/parley, like speaker.py and the download script
+        base = default_model_path().parent  # PARLAI_MODEL_DIR or ~/.cache/parlai, like speaker.py and the download script
         self._stt_dir, self._tts_dir = Path(stt_model or base / STT_DIR), Path(tts_model or base / TTS_DIR)
         self._voice_id, self._language = voice_id, None
         self._stt = self._tts = self._emit = self._error = None
@@ -133,7 +133,7 @@ class PipelineLocalEngine(SpeechEngine):
             raise PipelineError("speech models failed to load") from None
         self._emit = on_event
         for name, jobs, handle in (("stt", self._stt_jobs, self._transcribe), ("tts", self._tts_jobs, self._speak)):
-            thread = threading.Thread(target=self._work, args=(jobs, handle), name=f"parley-{name}", daemon=True)
+            thread = threading.Thread(target=self._work, args=(jobs, handle), name=f"parlai-{name}", daemon=True)
             thread.start()
             self._threads.append(thread)
 

@@ -15,18 +15,18 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
 from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 
-log = logging.getLogger("parley_mcp")
+log = logging.getLogger("parlai_mcp")
 TOOLS: dict = {}  # name -> (types.Tool, async fn)
 PROMPTS: dict = {}  # name -> (types.Prompt, async fn(arguments) -> types.GetPromptResult)
 NOTIFICATIONS: dict = {}  # method -> async fn(params)
 _session = None  # ServerSession of the latest inbound message: the one active client (v1: single client)
 
-# The full voice-loop protocol, served as the MCP prompt "parley-voice-loop" (prompts/get): the
+# The full voice-loop protocol, served as the MCP prompt "parlai-voice-loop" (prompts/get): the
 # single source of truth for how the client agent drives a live voice session.
 VOICE_LOOP_PROTOCOL = """\
-Parley voice-loop protocol — follow this whenever a voice session is active.
+Parlai voice-loop protocol — follow this whenever a voice session is active.
 
-Parley owns the audio: from voice_session_start until voice_session_stop the server listens
+Parlai owns the audio: from voice_session_start until voice_session_stop the server listens
 continuously, runs VAD, echo cancellation and barge-in detection, and publishes events. You are
 the brain: you read the events and decide what to say.
 
@@ -65,14 +65,14 @@ in your main turn instead.
 
 # Sent to the client in the initialize result: the full protocol inline (the model cannot call
 # prompts/get itself — prompts are user-controlled — so the handshake must carry it), plus a
-# pointer at the same text served as the MCP prompt "parley-voice-loop".
+# pointer at the same text served as the MCP prompt "parlai-voice-loop".
 INSTRUCTIONS = f"""\
-Parley is a local speech-to-speech voice server: the server itself listens continuously from
+Parlai is a local speech-to-speech voice server: the server itself listens continuously from
 voice_session_start until voice_session_stop and publishes events (voice_next_event pull, plus
 best-effort voice/* notifications). The client agent provides the brain.
 
 {VOICE_LOOP_PROTOCOL}
-The same protocol is also served as the MCP prompt "parley-voice-loop" (prompts/get), for hosts
+The same protocol is also served as the MCP prompt "parlai-voice-loop" (prompts/get), for hosts
 that surface prompts to the user."""
 
 
@@ -119,7 +119,7 @@ def notification(method: str):
     return register
 
 
-def discover(package: str = "parley_mcp") -> None:
+def discover(package: str = "parlai_mcp") -> None:
     """Import every module of the package so decorated handlers register themselves."""
     for info in pkgutil.walk_packages(importlib.import_module(package).__path__, f"{package}."):
         importlib.import_module(info.name)
@@ -190,7 +190,7 @@ async def serve(read, write) -> None:
         await fn(dict(ctx.params or {}))
 
     server = Server(
-        "parley",
+        "parlai",
         instructions=INSTRUCTIONS,
         on_list_tools=list_tools,
         on_call_tool=_call_tool,

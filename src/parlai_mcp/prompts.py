@@ -2,10 +2,10 @@
 
 from mcp import types
 
-from parley_mcp.server import VOICE_LOOP_PROTOCOL, prompt
+from parlai_mcp.server import VOICE_LOOP_PROTOCOL, prompt
 
 
-@prompt(name="parley-voice-loop")
+@prompt(name="parlai-voice-loop")
 async def voice_loop() -> types.GetPromptResult:
     """Full protocol for driving a live voice session: the listen-and-reply loop in a dedicated
     sub-agent, event handling, backchannels and barge-in etiquette."""

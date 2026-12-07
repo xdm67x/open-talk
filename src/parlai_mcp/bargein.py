@@ -30,7 +30,7 @@ resumes, as LiveKit's 0.5 s minimum interruption also does.
 
 import math
 
-from parley_mcp.processing import END_PROB, FRAME_MS, START_FRAMES, START_PROB
+from parlai_mcp.processing import END_PROB, FRAME_MS, START_FRAMES, START_PROB
 
 PAUSE, CONFIRM, REJECT = "pause", "confirm", "reject"
 ECHO_MARGIN_MS = 120  # beyond the device round trip: room reverb, the block already at the device, Silero's memory
