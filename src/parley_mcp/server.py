@@ -1,4 +1,4 @@
-"""Generic MCP stdio server: tools and notification handlers are auto-discovered."""
+"""Generic MCP stdio server: tools, prompts and notification handlers are auto-discovered."""
 
 import importlib
 import inspect
@@ -12,28 +12,68 @@ import anyio
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import MCPError
 from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 
 log = logging.getLogger("parley_mcp")
 TOOLS: dict = {}  # name -> (types.Tool, async fn)
+PROMPTS: dict = {}  # name -> (types.Prompt, async fn(arguments) -> types.GetPromptResult)
 NOTIFICATIONS: dict = {}  # method -> async fn(params)
 _session = None  # ServerSession of the latest inbound message: the one active client (v1: single client)
 
-# Sent to the client in the initialize result: tells the connected agent how to drive a voice session.
-INSTRUCTIONS = """\
+# The full voice-loop protocol, served as the MCP prompt "parley-voice-loop" (prompts/get): the
+# single source of truth for how the client agent drives a live voice session.
+VOICE_LOOP_PROTOCOL = """\
+Parley voice-loop protocol — follow this whenever a voice session is active.
+
+Parley owns the audio: from voice_session_start until voice_session_stop the server listens
+continuously, runs VAD, echo cancellation and barge-in detection, and publishes events. You are
+the brain: you read the events and decide what to say.
+
+Run the loop in a dedicated sub-agent, one per active voice session, so the main conversation
+stays free to think and answer in text. If your harness cannot spawn sub-agents, run the loop
+in your main turn instead.
+
+1. Get the active session: voice_session_list -> active_id.
+2. Loop on voice_next_event {session_id, timeout_ms: 30000} until the session stops.
+   voice_next_event returns as soon as an event arrives (long poll): the loop is
+   event-driven, do not sleep between calls. An empty list only means nothing happened
+   before the timeout: call voice_session_status, exit if its state is not "active",
+   otherwise call voice_next_event again.
+3. Event "transcript" with payload.is_final true: the user said payload.text. Reply out loud
+   with voice_speak_text {session_id, text}: a short, natural spoken sentence in the session's
+   language — plain text only, no markdown, no emoji, no lists. For a long answer, make one
+   voice_speak_text call per sentence or two, and between two calls poll
+   voice_next_event {session_id, timeout_ms: 0}: an empty list means no interruption, continue;
+   if an interrupt_detected arrived, stop and handle it (step 5) instead of speaking over the
+   user. Every voice_next_event call consumes the events it returns: process all of them in
+   order — a transcript gets a reply, interrupt_detected is handled as in step 5,
+   speaker_changed is informational (step 6), error is surfaced as in step 7.
+4. Backchannels: while you are still composing (never while the user is speaking), you may say
+   a very short filler out loud with voice_speak_text — "mm-hmm", "euh...", in the session's
+   language, under one second. voice_stream_audio_open is only for a client that produces its
+   own PCM (raw chunks as voice/stream_audio_chunk notifications); an LLM agent cannot
+   synthesize PCM, do not use it. The server's echo canceller keeps your own voice from being
+   detected as an interruption.
+5. Event "interrupt_detected": the user barged in while you were speaking. Acknowledge it
+   briefly out loud (a short apology in the session's language), then answer the new transcript.
+6. Event "speaker_changed": informational only (who is speaking changed); no reply needed.
+7. Event "error": surface it to the user in text.
+8. Never start a second voice session while one is active (voice_session_start switches the
+   active session); stop the loop and the sub-agent when the session stops.
+"""
+
+# Sent to the client in the initialize result: the full protocol inline (the model cannot call
+# prompts/get itself — prompts are user-controlled — so the handshake must carry it), plus a
+# pointer at the same text served as the MCP prompt "parley-voice-loop".
+INSTRUCTIONS = f"""\
 Parley is a local speech-to-speech voice server: the server itself listens continuously from
 voice_session_start until voice_session_stop and publishes events (voice_next_event pull, plus
-best-effort voice/* notifications). The client agent provides the brain. While a voice session is
-active, spawn a dedicated sub-agent that runs its live listen-and-reply loop:
-1. Get the active session with voice_session_list (active_id).
-2. Loop on voice_next_event {session_id, timeout_ms: 30000} until voice_session_status reports the
-   session is no longer active (stopped) — then exit the loop.
-3. For each event of type "transcript" with payload.is_final true, compose a short, natural spoken
-   reply in the session's language (plain text only, no markdown) and say it out loud with
-   voice_speak_text {session_id, text}.
-4. On "interrupt_detected" (user barged in), briefly acknowledge the interruption out loud.
-5. On "error", surface it to the user. One looping sub-agent per active session; stop it when the
-   session stops."""
+best-effort voice/* notifications). The client agent provides the brain.
+
+{VOICE_LOOP_PROTOCOL}
+The same protocol is also served as the MCP prompt "parley-voice-loop" (prompts/get), for hosts
+that surface prompts to the user."""
 
 
 def tool(schema: dict | None = None):
@@ -43,6 +83,23 @@ def tool(schema: dict | None = None):
         # 2.x rejects a tools/list entry whose schema lacks "type": "object", so default it
         schema_ = {"type": "object", "properties": {}, **(schema or {})}
         TOOLS[fn.__name__] = (types.Tool(name=fn.__name__, description=inspect.getdoc(fn) or "", input_schema=schema_), fn)
+        return fn
+
+    return register
+
+
+def prompt(name: str | None = None):
+    """Register an async function as an MCP prompt (prompts/list + prompts/get); its docstring is the description.
+    Prompt arguments are derived from the signature: a parameter without a default is required."""
+
+    def register(fn):
+        prompt_name = name or fn.__name__
+        arguments = [
+            types.PromptArgument(name=p.name, required=p.default is p.empty)
+            for p in inspect.signature(fn).parameters.values()
+            if p.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        ]
+        PROMPTS[prompt_name] = (types.Prompt(name=prompt_name, description=inspect.getdoc(fn) or "", arguments=arguments or None), fn)
         return fn
 
     return register
@@ -113,10 +170,33 @@ async def serve(read, write) -> None:
     async def list_tools(ctx, params):
         return types.ListToolsResult(tools=[spec for spec, _ in TOOLS.values()])
 
+    async def list_prompts(ctx, params):
+        return types.ListPromptsResult(prompts=[spec for spec, _ in PROMPTS.values()])
+
+    async def get_prompt(ctx, params: types.GetPromptRequestParams) -> types.GetPromptResult:
+        if params.name not in PROMPTS:  # -32602, not -32601: prompts/get is implemented, the name is not (spec 2026-07-28)
+            raise MCPError(types.INVALID_PARAMS, f"unknown prompt: {params.name}")
+        spec, fn = PROMPTS[params.name]
+        try:
+            inspect.signature(fn).bind(**(params.arguments or {}))
+        except TypeError as exc:  # unexpected or missing argument: invalid params, not an internal error
+            raise MCPError(types.INVALID_PARAMS, f"{params.name}: {exc}") from None
+        result = await fn(**(params.arguments or {}))
+        if result.description is None:
+            result.description = spec.description
+        return result
+
     async def handle(fn, ctx, params):  # MCP types drop unknown fields: hand over the raw params, not `params`
         await fn(dict(ctx.params or {}))
 
-    server = Server("parley", instructions=INSTRUCTIONS, on_list_tools=list_tools, on_call_tool=_call_tool)
+    server = Server(
+        "parley",
+        instructions=INSTRUCTIONS,
+        on_list_tools=list_tools,
+        on_call_tool=_call_tool,
+        on_list_prompts=list_prompts,
+        on_get_prompt=get_prompt,
+    )
     for method, fn in NOTIFICATIONS.items():
         server.add_notification_handler(method, types.NotificationParams, partial(handle, fn))
     server.middleware.append(_track)

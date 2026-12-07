@@ -8,7 +8,7 @@ from mcp import Client, types
 from mcp.client.stdio import StdioServerParameters
 from mcp.shared.message import SessionMessage
 
-from parley_mcp import server, tools
+from parley_mcp import prompts, server, tools  # noqa: F401  (importing registers the prompt)
 
 pytestmark = pytest.mark.anyio
 
@@ -34,8 +34,8 @@ async def connected(era="legacy"):  # raw JSON-RPC peer <-> server.serve() over 
             while True:
                 msg = (await from_server.receive()).message
                 if not isinstance(msg, types.JSONRPCNotification):
-                    assert isinstance(msg, types.JSONRPCResponse) and msg.id == rid, msg
-                    return msg.result
+                    assert isinstance(msg, (types.JSONRPCResponse, types.JSONRPCError)) and msg.id == rid, msg
+                    return msg.result if isinstance(msg, types.JSONRPCResponse) else msg
                 inbox.append(msg)
 
     async with anyio.create_task_group() as tg:
@@ -61,6 +61,11 @@ async def test_stdio_lists_and_calls_ping_on_both_eras(mode, version):
         assert '"pong": true' in ping.content[0].text
         unknown = await client.call_tool("nope", {})  # error boundary: a tool result, not a protocol error
         assert unknown.is_error and unknown.content[0].text.startswith("nope failed:")
+        assert "parley-voice-loop" in [p.name for p in (await client.list_prompts()).prompts]
+        prompt = await client.get_prompt("parley-voice-loop")
+        assert prompt.messages[0].content.text == server.VOICE_LOOP_PROTOCOL
+        assert client.server_capabilities.prompts is not None  # announced because on_list_prompts is set
+        assert server.VOICE_LOOP_PROTOCOL in (client.instructions or "")  # the handshake carries the full protocol
 
 
 async def test_dropped_in_tool_module_is_discovered(tmp_path, monkeypatch):
@@ -109,6 +114,56 @@ async def test_notification_handlers_start_in_arrival_order_and_do_not_block_eac
         await request("tools/list")
         assert seen == list(range(20))
         release.set()
+
+
+@pytest.mark.parametrize("era", ERAS)
+async def test_prompts_list_and_get_voice_loop(era):
+    async with connected(era) as (request, _, _):
+        listed = (await request("prompts/list"))["prompts"]
+        assert "parley-voice-loop" in [p["name"] for p in listed]
+        got = await request("prompts/get", {"name": "parley-voice-loop"})
+    assert got["description"]  # filled from the registered prompt's docstring
+    (message,) = got["messages"]
+    assert message["role"] == "user" and message["content"]["type"] == "text"
+    text = message["content"]["text"]
+    assert text == server.VOICE_LOOP_PROTOCOL  # one source of truth
+    for marker in ("sub-agent", "voice_next_event", "voice_session_status", "voice_speak_text", "voice_stream_audio_open", "interrupt_detected"):
+        assert marker in text
+
+
+@pytest.mark.parametrize("era", ERAS)
+async def test_unknown_prompt_is_invalid_params_and_the_server_survives(era):
+    async with connected(era) as (request, _, _):
+        bad = await request("prompts/get", {"name": "nope"})
+        # -32602 per spec 2026-07-28: prompts/get is implemented, the name is unknown
+        assert isinstance(bad, types.JSONRPCError) and bad.error.code == types.INVALID_PARAMS
+        assert (await request("tools/list"))["tools"]  # the connection is still usable
+
+
+@pytest.mark.parametrize("era", ERAS)
+async def test_prompt_with_unexpected_argument_is_invalid_params(era):
+    async with connected(era) as (request, _, _):
+        bad = await request("prompts/get", {"name": "parley-voice-loop", "arguments": {"lang": "fr"}})
+    assert isinstance(bad, types.JSONRPCError) and bad.error.code == types.INVALID_PARAMS
+
+
+@pytest.mark.parametrize("era", ERAS)
+async def test_prompt_arguments_come_from_the_signature(era, monkeypatch):
+    monkeypatch.setattr(server, "PROMPTS", dict(server.PROMPTS))
+
+    @server.prompt(name="test-with-args")
+    async def with_args(lang: str, tone: str = "neutral", **extra):
+        return types.GetPromptResult(messages=[])
+
+    async with connected(era) as (request, _, _):
+        listed = {p["name"]: p for p in (await request("prompts/list"))["prompts"]}
+        args = {a["name"]: a for a in listed["test-with-args"]["arguments"]}
+        assert set(args) == {"lang", "tone"}  # **extra is not advertised
+        assert args["lang"]["required"] is True and args["tone"]["required"] is False
+        bad = await request("prompts/get", {"name": "test-with-args"})  # missing required lang
+        assert isinstance(bad, types.JSONRPCError) and bad.error.code == types.INVALID_PARAMS
+        ok = await request("prompts/get", {"name": "test-with-args", "arguments": {"lang": "fr"}})
+        assert ok["messages"] == []
 
 
 @pytest.mark.parametrize("era", ERAS)

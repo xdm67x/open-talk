@@ -56,7 +56,7 @@ async def voice_session_status(args):
 
 @contract_tool(p.SpeakText)
 async def voice_speak_text(args):
-    """Speak `text` with the server TTS; returns once the engine has taken it (barge-in is not wired yet)."""
+    """Speak `text` with the server TTS; returns once the engine has taken it (a barge-in cuts playback and emits voice/interrupt_detected)."""
     voice_id = args.voice_id or sessions.config["voice_id"]
     sessions.get(args.session_id).voice.speak(args.text, voice_id)
     return {"session_id": args.session_id, "voice_id": voice_id}

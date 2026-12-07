@@ -13,6 +13,11 @@ Ten tools: `ping`, `voice_devices_list`, `voice_session_start`, `voice_session_s
 notifications with the agent's own PCM), `voice_next_event` (polls the event queue,
 `timeout_ms` <= 30000, returns `{seq, type, payload}[]`).
 
+One prompt: `parley-voice-loop` (`prompts/get`) returns the full voice-loop protocol — the
+listen-and-reply loop to run in a dedicated sub-agent, event handling, backchannels and
+barge-in etiquette. The handshake instructions (`initialize` / `server/discover`) carry the same
+protocol in full and point at the prompt.
+
 Events (server -> client): `voice/transcript`, `voice/interrupt_detected`,
 `voice/speaker_changed`, `voice/error` — as best-effort `voice/*` notifications and
 reliably via `voice_next_event`. Every event carries `t_ms` on one session clock
@@ -123,8 +128,9 @@ Related env vars: `PARLEY_STT_MODEL`, `PARLEY_TTS_MODEL` (model directories),
 (model cache location, default `~/.cache/parley`).
 
 Every module under `src/parley_mcp/` is imported at startup: add tools with
-`@tool()` and custom notifications with `@notification("method")` from
-`parley_mcp.server`. Logs are JSON lines on stderr; stdout is JSON-RPC only.
+`@tool()`, prompts with `@prompt()`, and custom notifications with
+`@notification("method")` from `parley_mcp.server`. Logs are JSON lines on
+stderr; stdout is JSON-RPC only.
 
 ## Usage
 
