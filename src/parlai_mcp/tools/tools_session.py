@@ -75,8 +75,11 @@ async def voice_stream_audio_open(args):
 async def voice_next_event(args):
     """Long-poll the session events (transcript, interrupt_detected, speaker_changed, error) as {seq, type, payload}.
 
-    Returns the queued events in order, consuming them, or an empty list after timeout_ms (max 30000).
-    The voice/* notifications carry the same payloads but are best effort: this tool is the reliable path.
+    Returns the queued events in order, consuming them, or an empty list after timeout_ms (0..30000).
+    Use timeout_ms=30000 in the outer loop, and timeout_ms=0 between two voice_speak_text calls
+    of the same reply: an interrupt_detected there means the user barged in mid-reply — stop
+    speaking and handle it. The voice/* notifications carry the same payloads but are best
+    effort: this tool is the reliable path.
     """
     return {"events": await sessions.next_events(args.session_id, args.timeout_ms)}
 

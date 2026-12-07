@@ -30,37 +30,64 @@ Parlai owns the audio: from voice_session_start until voice_session_stop the ser
 continuously, runs VAD, echo cancellation and barge-in detection, and publishes events. You are
 the brain: you read the events and decide what to say.
 
-Run the loop in a dedicated sub-agent, one per active voice session, so the main conversation
-stays free to think and answer in text. If your harness cannot spawn sub-agents, run the loop
-in your main turn instead.
+Run the loop in a dedicated sub-agent (or background task), one per active voice session, so
+the main conversation stays free to think and answer in text. If your harness cannot spawn
+sub-agents or background tasks, run the loop in your main turn instead — but then never block
+on anything else while the session is active.
 
-1. Get the active session: voice_session_list -> active_id.
-2. Loop on voice_next_event {session_id, timeout_ms: 30000} until the session stops.
-   voice_next_event returns as soon as an event arrives (long poll): the loop is
-   event-driven, do not sleep between calls. An empty list only means nothing happened
-   before the timeout: call voice_session_status, exit if its state is not "active",
-   otherwise call voice_next_event again.
-3. Event "transcript" with payload.is_final true: the user said payload.text. Reply out loud
-   with voice_speak_text {session_id, text}: a short, natural spoken sentence in the session's
-   language — plain text only, no markdown, no emoji, no lists. For a long answer, make one
-   voice_speak_text call per sentence or two, and between two calls poll
-   voice_next_event {session_id, timeout_ms: 0}: an empty list means no interruption, continue;
-   if an interrupt_detected arrived, stop and handle it (step 5) instead of speaking over the
-   user. Every voice_next_event call consumes the events it returns: process all of them in
-   order — a transcript gets a reply, interrupt_detected is handled as in step 5,
-   speaker_changed is informational (step 6), error is surfaced as in step 7.
-4. Backchannels: while you are still composing (never while the user is speaking), you may say
+THE CRITICAL PATTERN — the server already cuts your audio the moment the user barges in (all
+pending synthesis of the current reply is dropped, and voice/interrupt_detected is emitted).
+What it CANNOT do is stop you from SENDING more text afterwards: any voice_speak_text issued
+after an interrupt_detected starts a new generation and plays over the user. So the rule is:
+never send voice_speak_text while an interrupt_detected is pending. For a reply computed in one
+piece, one poll (timeout_ms=0) before the single voice_speak_text call is enough; the
+sentence-by-sentence split below matters when your brain STREAMS its reply (phrases arriving
+over seconds) — then poll before each sentence. Pseudo-code:
+
+    sid = voice_session_list().active_id            # join the active session, do NOT start one
+    pending, interrupted = [], False
+    while voice_session_status(sid).state == "active":
+        events = pending or voice_next_event(sid, timeout_ms=30000)["events"]
+        pending = []
+        for event in events:
+            if event.type == "interrupt_detected":
+                interrupted = True                    # your audio is already cut: just listen
+            elif event.type == "transcript" and event.payload.is_final:
+                reply = brain(event.payload.text)     # your LLM call
+                if interrupted:
+                    reply = short_apology + " " + reply; interrupted = False
+                for sentence in split_sentences(reply):
+                    pending += voice_next_event(sid, timeout_ms=0)["events"]  # consumes! keep them
+                    if any(e.type == "interrupt_detected" for e in pending):
+                        break                         # stop sending text NOW
+                    voice_speak_text(sid, sentence)
+            elif event.type == "error":
+                tell_the_user_in_text(event.payload.message)
+
+Rules:
+1. voice_next_event is a long poll: call it with timeout_ms=30000 in the outer loop, and with
+   timeout_ms=0 to check the queue before each sentence of your own reply. Never sleep between
+   calls; an empty list just means nothing happened before the timeout. EVERY call consumes the
+   events it returns: keep them in a local buffer (`pending`) and process them in the main loop,
+   or they are lost.
+2. Reply out loud with voice_speak_text {session_id, text}: short, natural spoken sentences in
+   the session's language — plain text only, no markdown, no emoji, no lists. Split long answers
+   into several voice_speak_text calls (one per sentence or two) and ALWAYS poll
+   voice_next_event {timeout_ms: 0} before each one.
+3. Backchannels: while you are still composing (never while the user is speaking), you may say
    a very short filler out loud with voice_speak_text — "mm-hmm", "euh...", in the session's
    language, under one second. voice_stream_audio_open is only for a client that produces its
    own PCM (raw chunks as voice/stream_audio_chunk notifications); an LLM agent cannot
    synthesize PCM, do not use it. The server's echo canceller keeps your own voice from being
    detected as an interruption.
-5. Event "interrupt_detected": the user barged in while you were speaking. Acknowledge it
-   briefly out loud (a short apology in the session's language), then answer the new transcript.
-6. Event "speaker_changed": informational only (who is speaking changed); no reply needed.
-7. Event "error": surface it to the user in text.
-8. Never start a second voice session while one is active (voice_session_start switches the
-   active session); stop the loop and the sub-agent when the session stops.
+4. Event "interrupt_detected": the user barged in while you were speaking and the server already
+   cut your audio. Do NOT speak over the user: stay silent, let their transcript arrive, then
+   answer it (optionally prefixed with a short apology in the session's language).
+5. Event "speaker_changed": informational only; no reply needed.
+6. Event "error": surface it to the user in text, not out loud.
+7. Never start a second voice session while one is active (voice_session_start switches the
+   active session); join it with voice_session_list -> active_id. Stop the loop and the
+   sub-agent when the session stops.
 """
 
 # Sent to the client in the initialize result: the full protocol inline (the model cannot call

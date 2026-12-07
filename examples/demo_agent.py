@@ -1,11 +1,12 @@
 """Demo MCP client: the copy-paste template for plugging any AI agent into the parlai voice server.
 
 Run from the repo root: `uv run examples/demo_agent.py [turns]` (turns optional, default: until Ctrl-C).
-It launches the server as a subprocess on the default microphone/speaker, opens one voice session,
-prints every event it pulls, and answers each final transcript with `voice_speak_text`. The agent's
-brain is respond() below: scripted here, replace it with any local LLM call. Only text crosses MCP,
-never audio. The server also sends voice/* notifications with the same payloads, but they are best
-effort; voice_next_event is the reliable path (docs/usage.md has the full contract).
+It launches the server as a subprocess on the default microphone/speaker and runs the correct
+voice loop from `examples/voice_loop.py`: long-poll `voice_next_event`, answer each final
+transcript with `voice_speak_text`, polling `voice_next_event {timeout_ms: 0}` before speaking
+so a barge-in (`interrupt_detected`) that arrived while the brain was thinking never gets
+spoken over. The agent's brain is `brain()` below: scripted here, replace it with any local LLM
+call. Only text crosses MCP, never audio.
 
 Engine: the subprocess inherits the environment, so `PARLAI_ENGINE=pipeline_local uv run
 examples/demo_agent.py` runs real speech (models first: `uv run scripts/download_models.py`);
@@ -20,46 +21,38 @@ from pathlib import Path
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from examples.voice_loop import voice_loop
+
 ROOT = Path(__file__).resolve().parent.parent
 REPLY = "Got it."  # the scripted answer
 
 
-async def respond(transcript: str) -> str:
-    """The agent's brain. Any local LLM works: the contract is text in, `voice_speak_text` out."""
-    return REPLY
+async def brain(event: dict) -> str | None:
+    """The agent's brain. Receives EVERY event {seq, type, payload}; return the text to speak
+    (for a final transcript), or None for informational events. Any local LLM works: the
+    contract is text in, `voice_speak_text` out."""
+    p = event["payload"]
+    if event["type"] == "transcript":
+        print(f"[{p['t_ms']:>6} ms] {'final  ' if p.get('is_final') else 'partial'} {p['speaker']}: {p['text']}")
+        if p.get("is_final"):
+            print(f"          replied: {REPLY}")
+            return REPLY
+    elif event["type"] == "interrupt_detected":
+        print(f"[{p['t_ms']:>6} ms] interrupt: playback cut, listening again")
+    elif event["type"] == "speaker_changed":
+        print(f"speaker changed: {p['speaker']}")
+    elif event["type"] == "error":
+        print(f"error {p['code']}: {p['message']}")  # surfaced in text, per the protocol
+    return None
 
 
 async def run(client, turns: int | None = None, start: dict | None = None) -> list[str]:
-    """One voice session on the default devices: answer each final transcript with a spoken reply.
+    """One voice session on the default devices, run with the interruptible voice loop.
 
     `turns` None = until interrupted; `start` overrides the voice_session_start arguments ({} = defaults).
     Returns the final transcripts answered."""
-    result = await client.call_tool("voice_session_start", start or {})
-    assert not result.is_error, result.content[0].text
-    sid = result.structured_content["session_id"]
-    print(f"session {sid}: speak to the microphone")
-    answered = []
-    try:
-        while turns is None or len(answered) < turns:
-            result = await client.call_tool("voice_next_event", {"session_id": sid, "timeout_ms": 30_000})
-            for event in result.structured_content["events"]:
-                p = event["payload"]
-                if event["type"] == "transcript":
-                    print(f"[{p['t_ms']:>6} ms] {'final  ' if p['is_final'] else 'partial'} {p['speaker']}: {p['text']}")
-                    if p["is_final"]:
-                        reply = await respond(p["text"])
-                        await client.call_tool("voice_speak_text", {"session_id": sid, "text": reply})
-                        answered.append(p["text"])
-                        print(f"          replied: {reply}")
-                elif event["type"] == "interrupt_detected":
-                    print(f"[{p['t_ms']:>6} ms] interrupt: playback cut, listening again")
-                elif event["type"] == "speaker_changed":
-                    print(f"speaker changed: {p['speaker']}")
-                elif event["type"] == "error":
-                    print(f"error {p['code']}: {p['message']}")
-    finally:
-        await client.call_tool("voice_session_stop", {"session_id": sid})
-    return answered
+    return await voice_loop(client, brain=brain, start=start or {}, turns=turns)
 
 
 def main() -> None:
