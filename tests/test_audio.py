@@ -46,6 +46,25 @@ def test_loopback_moves_frames_through_the_queues():
     assert all(s.closed for s in factory.streams)
 
 
+def test_the_output_hook_gets_every_block_as_the_device_does_and_a_failing_hook_is_only_recorded():
+    got, factory = [], MockFactory()
+    engine = AudioEngine(factory, on_output=got.append)
+    engine.start()
+    _, speaker = factory.streams
+    voice = bytes([7]) * FRAME_BYTES
+    engine.play(voice)
+    assert [speaker.pull(), speaker.pull()] == got == [voice, bytes(FRAME_BYTES)]  # the underrun's silence too
+    failure = RuntimeError("hook failed")
+
+    def boom(pcm):
+        raise failure
+
+    engine._on_output_hook = boom
+    engine.play(voice)
+    assert speaker.pull() == voice and engine.last_error is failure  # the device still got its block
+    engine.stop()
+
+
 def test_queue_bound_drops_oldest_capture_and_rejects_newest_playback():
     factory = MockFactory()
     engine = AudioEngine(factory, capture_frames=2, playback_frames=2)

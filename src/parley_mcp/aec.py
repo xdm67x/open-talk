@@ -4,6 +4,12 @@ Entry points: EchoCanceller (set_reference, process, load) and AecError. Pipelin
 No model file: AEC3 is compiled into the livekit wheel, so nothing is downloaded and nothing leaves the machine.
 Lock-free: set_reference (playback side) only appends to a bounded deque and process (capture side) only pops
 from it, so neither side ever waits for the other or calls into the audio engine: they cannot deadlock.
+
+Alignment: the reference must be continuous, every block the device played, silence included, as the output
+callback hands it over. The deque then pairs the n-th 10 ms of mic with the n-th 10 ms of playback whatever the
+timing of either side, so the delay AEC3 sees is the device round trip and stays put. Agent audio alone, released
+when the capture side gets round to it, re-anchors that pairing at every reply on the capture timing (PortAudio
+delivers macOS input in bursts, the pump stalls): AEC3 then chases a moving delay and the agent hears itself.
 """
 
 import collections
@@ -46,7 +52,7 @@ class EchoCanceller:
         self._rtc, self._apm = rtc, apm
 
     def set_reference(self, pcm: bytes) -> None:
-        """Queue audio the speaker is playing, at playback pace; any whole number of 16-bit samples."""
+        """Queue audio the speaker is playing, at playback pace, silence included; any whole number of 16-bit samples."""
         if len(pcm) % SAMPLE_WIDTH:
             raise ValueError("PCM must be whole 16-bit samples")
         self._tail += pcm

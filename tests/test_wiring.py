@@ -30,14 +30,19 @@ def devices(monkeypatch):
 
 
 class LoudFrameCore:
-    """Stands in for ProcessingCore: a segment is a run of non-silent frames (the real VAD is exercised once)."""
+    """Stands in for ProcessingCore: a segment is a run of non-silent frames (the real VAD is exercised once), and the
+    speech probability is 1 on a non-silent frame, 0 on silence."""
 
-    speaking, frames = False, 0
+    speaking, frames, probability = False, 0, 0.0
 
     def process(self, frame):
         index, self.frames = self.frames, self.frames + 1  # the frame index of the real core
         was, self.speaking = self.speaking, any(frame)
+        self.probability = float(self.speaking)
         return [SpeechStart(index) if self.speaking else SpeechEnd(index)] if was != self.speaking else []
+
+    def reset(self):
+        self.speaking = False
 
 
 def spied_core(monkeypatch):

@@ -15,7 +15,7 @@ VAD_MODEL_ENV = "PARLEY_VAD_MODEL"
 FRAME_MS = FRAME_BYTES // SAMPLE_WIDTH * 1000 // RATE
 _NS_BYTES = RATE // 100 * SAMPLE_WIDTH  # the WebRTC NS only takes 10 ms blocks
 START_PROB, END_PROB = 0.5, 0.35  # Silero's defaults; the lower end threshold stops flicker on word tails
-# 3 frames span two VAD chunks: a click must not cut the agent's playback, yet barge-in stays under 100 ms.
+# 3 frames span two VAD chunks: a click must not cut the agent's playback, yet it pauses within 100 ms (bargein.py).
 START_FRAMES = 3
 # Measured with the NS and VAD tail: pauses up to ~240 ms stay in one turn, yet SpeechEnd lands ~360 ms after
 # the speech stops, inside the 200-400 ms endpoint budget of docs/market-analysis.md (it adds to every turn).
@@ -67,6 +67,15 @@ class ProcessingCore:
         except Exception as exc:
             raise ProcessingError(f"cannot load noise suppression / VAD (model: {self._model_path or 'bundled'}): {exc}") from exc
         self._rtc, self._ns, self._vad = rtc, ns, vad
+
+    @property
+    def probability(self) -> float:
+        """The VAD's latest speech probability (0-1): the chunk that ended last, as process() left it."""
+        return self._prob
+
+    def reset(self) -> None:
+        """Forget the speech in progress, without an event: the next start is judged afresh (a rejected barge-in)."""
+        self._speaking, self._run = False, 0
 
     def process(self, pcm_frame: bytes) -> list[Event]:
         """One audio-engine frame (FRAME_BYTES of 16 kHz int16 mono) in, zero or one event out."""

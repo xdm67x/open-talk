@@ -75,6 +75,20 @@ def test_short_pause_stays_in_one_segment_but_a_long_one_splits():
     assert kinds(utterance(40)) == [SpeechStart, SpeechEnd, SpeechStart, SpeechEnd]
 
 
+def test_reset_drops_the_speech_in_progress_without_an_event_and_a_new_start_follows():
+    samples = noise(LEAD, 100) + speech(60) + noise(TAIL, 100)
+    pcm, core, size = struct.pack(f"<{len(samples)}h", *samples), ProcessingCore(), FRAME_SAMPLES * 2
+    frames = [pcm[i : i + size] for i in range(0, len(pcm), size)]
+    events, at = [], 0
+    while not events:
+        events, at = core.process(frames[at]), at + 1
+    assert kinds(events) == [SpeechStart] and core.probability >= 0.5
+    core.reset()  # e.g. a barge-in candidate rejected while the speech goes on
+    after = [(i, e) for i in range(at, len(frames)) for e in core.process(frames[i])]
+    assert [type(e) for _, e in after] == [SpeechStart, SpeechEnd]
+    assert after[0][0] < at + 3 + 2  # judged afresh: START_FRAMES more frames of speech, give or take a VAD chunk
+
+
 @pytest.mark.parametrize("via_env, content", [(False, None), (True, b"not a model")])
 def test_missing_or_corrupt_model_raises_processing_error(tmp_path, monkeypatch, via_env, content):
     path = tmp_path / "silero.bin"

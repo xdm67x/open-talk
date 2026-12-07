@@ -19,8 +19,9 @@ from types import SimpleNamespace
 
 import anyio
 
-from parley_mcp import audio, processing, protocol, server
+from parley_mcp import audio, bargein, processing, protocol, server
 from parley_mcp.aec import EchoCanceller
+from parley_mcp.bargein import CONFIRM, PAUSE, REJECT, Candidate
 from parley_mcp.engine import AudioOut, Transcript
 from parley_mcp.playback import PlaybackController
 from parley_mcp.processing import ProcessingCore, SpeechEnd, SpeechStart
@@ -39,6 +40,9 @@ STREAM_CHUNKS = 64  # buffered chunks per inbound audio stream
 TICK_S = 0.02  # pump wake-up when the mic delivers nothing: one capture frame, so playback is still serviced
 # SpeechStart fires START_FRAMES after the onset, the VAD works on 32 ms chunks and a soft attack scores late: keep 200 ms before it
 PRE_ROLL_FRAMES = processing.START_FRAMES + 7
+# the ring also holds what a barge-in candidate kept back while it was verified (bargein.py), at most this many frames
+HELD_FRAMES = bargein.MAX_ONSET_FRAMES + bargein.MAX_DRAIN_FRAMES + 2 * bargein.VERIFY_FRAMES + 1
+AEC_WARMUP_SAMPLES = bargein.AEC_WARMUP_S * audio.RATE
 MAX_SEGMENT_BYTES = 30 * audio.RATE * audio.SAMPLE_WIDTH  # speaker tracking: a segment is kept up to 30 s, which bounds memory
 MAX_BACKLOG = audio.RATE * audio.SAMPLE_WIDTH  # 1 s of audio: agent stream chunks stay buffered (and are counted dropped) beyond it
 ERROR_COOLDOWN_S = 5.0  # a failing frame loop would report 50 times a second: once per code per window
@@ -65,6 +69,7 @@ class Session:
         self.args, self.device_in, self.device_out = args, device_in, device_out  # devices resolved to ids, None = default
         self.latency = {stage: deque(maxlen=LATENCY_WINDOW) for stage in STAGES}
         self.events, self.seq, self.dropped_events = [], 0, 0
+        self.false_barge_ins = 0  # kept across stop/resume, like the latency samples
         self.streams = {}  # handle -> SimpleNamespace(chunks, closed, dropped, sink, stale): sink is the engine's AudioStream
         self.voice = None  # the Voice pipeline, set by SessionManager.start/resume
         self._wake = anyio.Event()
@@ -215,6 +220,7 @@ class SessionManager:
             "queued_events": len(s.events),
             "dropped_events": s.dropped_events,
             "streams": {h: {"queued_chunks": len(x.chunks), "dropped_chunks": x.dropped, "closed": x.closed} for h, x in s.streams.items()},
+            "false_barge_ins": s.false_barge_ins,  # speech over the agent dropped as its own echo (bargein.py), since start
         }
 
     def record(self, stage: str, ms: float) -> None:
@@ -302,12 +308,18 @@ class SessionManager:
 class Voice:
     """The audio pipeline of one session: devices, DSP, engine and the pump thread that joins them.
 
-    Threads: the pump (_run) is the only user of the EchoCanceller, ProcessingCore and SpeakerTracker (not thread-safe);
-    anything it or the engine publishes hops to the event loop (_post), where emit must run.
+    Threads: the pump (_run) is the only user of the EchoCanceller's capture side, ProcessingCore and SpeakerTracker
+    (not thread-safe); the output callback feeds the AEC reference (lock-free); anything the pump or the engine
+    publishes hops to the event loop (_post), where emit must run.
     Frames: capture -> AEC (if aec) -> ProcessingCore -> engine, which hears post-AEC, pre-noise-suppression audio. v1
     accepts `noise_suppression` and `vad.aggressiveness` but cannot apply them: ProcessingCore has no switch for either.
-    Playback: `playback` (PlaybackController) holds the backlog and the AEC reference; the pump retries it every tick.
-    Barge-in (SpeechStart while playback.is_playing), in the pump thread, before the new speech reaches the engine:
+    Playback: `playback` (PlaybackController) holds the backlog; the pump retries it every tick. The AEC reference is
+    every block the device gets, silence included, straight from the output callback (see aec.py: why continuous).
+    Own voice: a SpeechStart while the agent's echo may be in the microphone (it is sounding, or stopped less than a
+    `drain` ago) is a bargein.Candidate: the agent is paused at once and the speech held back until it outlives the
+    echo. Confirmed, it is a barge-in and the held audio (pre-roll included) reaches the engine; rejected, the agent
+    resumes where it paused and nothing reaches the engine or the client (counted in `false_barge_ins`).
+    Barge-in (a confirmed candidate while playback.is_playing), in the pump thread, before the speech reaches the engine:
     playback.stop(), engine.interrupt() (a failure is a generic engine_error), drop what the agent streamed and the
     chunks it still sends on those streams (until it opens a new one), emit voice/interrupt_detected once.
     Engine audio is muted from the stop until the agent's next speak/open_stream: a belt to interrupt()'s braces.
@@ -330,13 +342,16 @@ class Voice:
 
     def __init__(self, manager, session, loop):
         self.manager, self.session, self.loop = manager, session, loop
-        self.audio, self.engine = audio.AudioEngine(manager.audio_factory), None
         self.aec = EchoCanceller() if session.args.aec else None
+        self.audio, self.engine = audio.AudioEngine(manager.audio_factory, on_output=self.aec and self.aec.set_reference), None
         self.core = ProcessingCore()
         self.tracker = SpeakerTracker() if session.args.diarization else None
         self.speaker = "speaker_0"  # current speaker, and the baseline: the first segment is not a "change"
-        self.playback = PlaybackController(self.audio, self.aec and self.aec.set_reference, self._first_audio)
-        self._ring, self._segment, self._speaking = deque(maxlen=PRE_ROLL_FRAMES), bytearray(), False
+        self.playback = PlaybackController(self.audio, self._first_audio)
+        self._ring, self._segment, self._speaking = deque(maxlen=PRE_ROLL_FRAMES + HELD_FRAMES), bytearray(), False
+        self.drain = bargein.drain_frames(0)  # set from the devices' latency once they are open (start)
+        self._echo_until = -1  # last frame index that may still hold the agent's echo
+        self._candidate, self._strikes = None, 0  # speech under verification; rejections in the current reply
         self._t_end = self._t_final = self._t_reply = None  # turn stamps: SpeechEnd, final transcript, agent reply
         # The capture clock behind every t_ms the client sees: the pump counts frames and stores the last end-of-speech time,
         # the loop thread reads them. A plain int store is atomic, so no lock: a stale read is at worst one frame behind.
@@ -350,6 +365,7 @@ class Voice:
         code = "audio_error"
         try:
             self.audio.start(self.session.device_in, self.session.device_out)
+            self.drain = bargein.drain_frames(self.audio.round_trip_ms)
             code = "engine_error"
             self.engine = self.manager.make_engine()
             self.engine.start(self.session, self._on_event)
@@ -361,7 +377,10 @@ class Voice:
             self.stop()
             raise ContractError(code, ERRORS[code]) from None
         self._thread.start()
-        log.info("voice session started: engine=%s aec=%s diarization=%s", type(self.engine).__name__, bool(self.aec), bool(self.tracker))
+        log.info(
+            "voice session started: engine=%s aec=%s diarization=%s round_trip_ms=%.0f drain_frames=%d",
+            type(self.engine).__name__, bool(self.aec), bool(self.tracker), self.audio.round_trip_ms, self.drain,
+        )
 
     def stop(self) -> None:
         """Idempotent, never raises: end the pump, close the engine, release the devices."""
@@ -417,11 +436,9 @@ class Voice:
             return default
 
     def _tick(self) -> None:
-        """Each capture frame period: retry the backlog, move agent stream chunks in, pace the AEC reference, watch the device."""
+        """Each capture frame period: retry the backlog, move agent stream chunks in, watch the device."""
         self._try("audio_error", self.playback.play)
         self._try("engine_error", self._drain_streams)
-        if self.aec:
-            self._try("aec_error", self.playback.release_reference)
         error = self.audio.last_error
         if error is not None and error is not self._seen_error:
             self._seen_error = error
@@ -429,7 +446,10 @@ class Voice:
             self._post(self.manager.stop, self.session.id)  # the devices are suspect: end the session after the voice/error
 
     def _process(self, frame: bytes) -> None:
-        self._frames += 1
+        index, self._frames = self._frames, self._frames + 1  # this frame's index on the capture clock (ProcessingCore's)
+        sounding = self.playback.is_sounding
+        if sounding:  # the agent's echo can be in the microphone until a drain from now
+            self._echo_until = index + self.drain
         lag = self.audio.capture_queue.qsize() * processing.FRAME_MS  # frames queued behind this one were captured after it
         t0 = time.perf_counter()
         if self.aec:
@@ -439,9 +459,25 @@ class Voice:
         events = self._try("processing_error", self.core.process, frame, default=[])
         t2 = time.perf_counter()
         end = next((e for e in events if isinstance(e, SpeechEnd)), None)
-        if start := next((e for e in events if isinstance(e, SpeechStart)), None):
+        start, held = next((e for e in events if isinstance(e, SpeechStart)), None), 0
+        if start and index <= self._echo_until:  # the VAD may be hearing the agent: verified before anything happens
+            if self._strikes >= bargein.MAX_STRIKES:  # its echo keeps leaking: this reply plays on, uninterruptible
+                self.core.reset()  # judged afresh on the next frames: once the echo is gone, the user's start is a start
+            else:
+                warm = self.aec is not None and self.audio.position < AEC_WARMUP_SAMPLES  # the canceller is converging
+                self._candidate = Candidate(start, index, self._echo_until + 1, self.drain, self._strikes + warm)
+            start = None
+        elif not self._candidate and index > self._echo_until:
+            self._strikes = 0  # out of the agent's reach: its next reply starts with a clean slate
+        if self._candidate:
+            held = index - self._candidate.index
+            if (start := self._verify(index, sounding, end)) is None:
+                return  # held back, or dropped as the agent's echo
+        if start:
             self._try("audio_error", self._barge_in, start)  # whatever it does, the new speech still reaches the engine
-            self._speaking, self._segment, chunk = True, bytearray(), b"".join(self._ring)  # the ring ends with this frame
+            self.playback.resume()  # a candidate confirmed after the agent finished paused nothing that stop() released
+            pre_roll = list(self._ring)[-(PRE_ROLL_FRAMES + held) :]  # ends with this frame
+            self._speaking, self._segment, chunk = True, bytearray(), b"".join(pre_roll)
         elif self._speaking:
             chunk = frame
         else:
@@ -457,9 +493,28 @@ class Voice:
                 self._track_speaker(bytes(self._segment))
         self._try("engine_error", self.engine.feed_pcm, chunk, bool(end))
 
+    def _verify(self, index: int, sounding: bool, end) -> SpeechStart | None:
+        """Step the barge-in candidate and act on its verdict (bargein.py). Returns its SpeechStart once confirmed."""
+        candidate = self._candidate
+        verdict = REJECT if end else candidate.step(index, self.core.probability, sounding)  # it ended unverified
+        if verdict == PAUSE:
+            self.playback.pause()  # the user hears the agent yield now; nothing is flushed or cancelled yet
+        if verdict not in (CONFIRM, REJECT):
+            return None
+        self._candidate = None
+        if verdict == CONFIRM:
+            return candidate.start
+        self.playback.resume()  # from the very sample it paused on
+        if not end:
+            self.core.reset()  # the next start is judged afresh: real speech after the echo is not lost
+        self._strikes += 1
+        self.session.false_barge_ins += 1
+        log.info("speech over the agent dropped as its own echo: frame %d, strike %d", candidate.index, self._strikes)
+        return None
+
     def _barge_in(self, start: SpeechStart) -> None:
         """The user speaks over the agent: cut its audio first, then tell the engine and the agent. Does nothing unless
-        the agent is playing. Synchronous in the pump thread, no wait: the cut costs the SpeechStart frame plus one flush."""
+        the agent is playing. Synchronous in the pump thread, no wait: a flush (the candidate's pause already silenced it)."""
         if not self.playback.is_playing:
             return
         self.playback.stop()
