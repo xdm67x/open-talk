@@ -1,6 +1,6 @@
 # parlai
 
-Local speech-to-speech MCP server for AI agents: stdio only (no network port),
+Local voice-to-voice MCP server for AI agents: stdio only (no network port),
 macOS / Apple Silicon, built on the low-level [`mcp`](https://github.com/modelcontextprotocol/python-sdk)
 SDK. Full-duplex voice sessions with barge-in, real local STT/TTS (or a fake
 engine for tests); design in [issue #1](https://github.com/xdm67x/parlai/issues/1).
